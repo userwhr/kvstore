@@ -37,20 +37,23 @@ hashnode_t *_create_node(char *key, char *value) {
 
 #if ENABLE_KEY_POINTER
 	char *kcopy = malloc(strlen(key) + 1);
-	if (kcopy == NULL) return NULL;
+	if (kcopy == NULL) {
+		free(node);
+		return NULL;
+	}
 	memset(kcopy, 0, strlen(key) + 1);
 	strncpy(kcopy, key, strlen(key));
-
-	node->key = kcopy;
 
 	char *kvalue = malloc(strlen(value) + 1);
 	if (kvalue == NULL) {
 		free(kcopy);
+		free(node);
 		return NULL;
 	}
 	memset(kvalue, 0, strlen(value) + 1);
 	strncpy(kvalue, value, strlen(value));
 
+	node->key = kcopy;
 	node->value = kvalue;
 
 #else
@@ -144,6 +147,7 @@ int hash_set(kvs_hash_t *hash, char *key, char *value) {
 	}
 
 	hashnode_t *new_node = _create_node(key, value);
+	if (new_node == NULL) return -1;
 	new_node->next = hash->nodes[idx];
 	hash->nodes[idx] = new_node;
 
@@ -198,13 +202,13 @@ int hash_mod(kvs_hash_t *hash, char *key, char *value) {
 		return 1;
 	}
 
-	// node -->
-	free(node->value);
-
+	// 先分配成功再释放旧值，避免分配失败时 node->value 变成悬垂指针
 	char *kvalue = malloc(strlen(value) + 1);
 	if (kvalue == NULL) return -2;
 	memset(kvalue, 0, strlen(value) + 1);
 	strncpy(kvalue, value, strlen(value));
+
+	free(node->value);
 	node->value = kvalue;
 
 	return 0;

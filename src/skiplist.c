@@ -116,11 +116,13 @@ int skiplist_set(kvs_skiplist_t *inst, char *key, char *value) {
   // 检查key是否已存在，存在则更新value
   current = current->forward[0];
   if (current && strcmp(current->key, key) == 0) {
-    free(current->value); // 释放旧value
-    current->value = (char *)malloc(strlen(value) + 1);
-    if (!current->value)
+    // 先分配成功再释放旧值：分配失败时保留旧值，避免留下悬垂指针
+    char *new_value = (char *)malloc(strlen(value) + 1);
+    if (!new_value)
       return -1;
-    strcpy(current->value, value);
+    strcpy(new_value, value);
+    free(current->value);
+    current->value = new_value;
     return 0;
   }
 
@@ -148,9 +150,9 @@ int skiplist_set(kvs_skiplist_t *inst, char *key, char *value) {
   return 0;
 }
 
-// 4. 获取键对应的值（对应kvs_rbtree_get）
-char *skiplist_get(kvs_skiplist_t *inst, char *key) {
-  if (!inst || !key || strlen(key) == 0)
+// 内部查找：返回节点指针，不拷贝 value（get/exist 共用）
+static Node *skiplist_search_node(kvs_skiplist_t *inst, const char *key) {
+  if (!inst || !inst->header || inst->level <= 0 || !key || strlen(key) == 0)
     return NULL;
 
   Node *current = inst->header;
@@ -162,14 +164,26 @@ char *skiplist_get(kvs_skiplist_t *inst, char *key) {
   }
 
   current = current->forward[0];
-  // 找到则返回value的拷贝（避免外部修改/释放导致问题）
-  if (current && strcmp(current->key, key) == 0) {
-    char *val = (char *)malloc(strlen(current->value) + 1);
-    strcpy(val, current->value);
-    return val;
-  }
+  if (current && strcmp(current->key, key) == 0)
+    return current;
 
   return NULL;
+}
+
+// 4. 获取键对应的值（对应kvs_rbtree_get）
+char *skiplist_get(kvs_skiplist_t *inst, char *key) {
+  Node *node = skiplist_search_node(inst, key);
+  if (!node)
+    return NULL;
+
+  // 返回 value 的拷贝（避免外部修改/释放导致问题，调用方负责 free）
+  size_t len = strlen(node->value) + 1;
+  char *val = (char *)malloc(len);
+  if (!val)
+    return NULL;
+  memcpy(val, node->value, len);
+
+  return val;
 }
 
 // 5. 删除键值对（对应kvs_rbtree_del）
@@ -239,15 +253,14 @@ int skiplist_mod(kvs_skiplist_t *inst, char *key, char *value) {
     return 1; // key不存在，返回1（区分参数错误的-1）
   }
 
-  // 4. key存在，执行value更新（和set函数的更新逻辑一致）
-  free(current->value); // 释放旧value内存
-  current->value = (char *)malloc(strlen(value) + 1);
-  if (!current->value) {
-    // 内存分配失败：这里建议返回新的错误码（比如-3），也可降级返回-1（参数/资源类错误）
-    // 按你的核心需求，优先保证「key不存在返回-1」的语义，这里暂返回-1（或自定义-3）
+  // 4. key存在，执行value更新
+  //    先分配成功再释放旧值，避免分配失败时 current->value 变成悬垂指针
+  char *new_value = (char *)malloc(strlen(value) + 1);
+  if (!new_value)
     return -1;
-  }
-  strcpy(current->value, value); // 拷贝新value
+  strcpy(new_value, value);
+  free(current->value);
+  current->value = new_value;
 
   // 5. 修改成功，返回0
   return 0;
@@ -256,10 +269,7 @@ int skiplist_exist(kvs_skiplist_t *inst, char *key) {
   if (inst == NULL || key == NULL) {
     return -1;
   }
-  char *ret = skiplist_get(inst, key);
-  if (ret == NULL) {
-    return 1;
-  } else {
-    return 0;
-  }
+  // 直接查节点，不再经过 skiplist_get：
+  // 后者每次都会 malloc 一份 value 副本，这里丢弃会导致每次 SKEXIST 泄漏一块内存
+  return skiplist_search_node(inst, key) ? 0 : 1;
 }
