@@ -289,6 +289,11 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
     } else if (ret == 0) {
       result.need_aof = 1;
       length = sprintf(response, "+OK\r\n");
+    } else {
+      /* ret > 0: KVS_RBTREE_ERR_KEY_NOT_EXIST
+       * 必须回包：漏掉这个分支会让 response 保持空串、len=0，
+       * reactor 会把 0 字节响应入队，客户端永远等不到回复 */
+      length = sprintf(response, "-ERR key not exist\r\n");
     }
     break;
 
@@ -532,8 +537,9 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
     }
     if (g_config.enable_full_persist == 1) {
       dump_all_to_disk();
-      sprintf(response, "+OK\r\n");
     }
+    /* 持久化关闭时 SAVE 是空操作，但依然要回包，否则客户端会一直等 */
+    length = sprintf(response, "+OK\r\n");
     break;
   }
   case COMMAND: {
@@ -728,6 +734,12 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
   default:
     length = sprintf(response, "-ERR unknown command\r\n");
     break;
+  }
+
+  // 兜底：任何分支都不允许返回空响应。
+  // 空响应会让 reactor 入队一个 0 字节的 send 项，客户端收不到任何字节、一直阻塞。
+  if (response[0] == '\0') {
+    length = sprintf(response, "-ERR empty response\r\n");
   }
 
   len_rsp = strlen(response);

@@ -334,12 +334,18 @@ static KvsRbtreeNode *rbtree_delete_node(kvs_rbtree_t *tree, KvsRbtreeNode *z) {
 
   // 4. 若删除的是后继节点，拷贝键值到原节点
   if (del_node != z) {
-    // 释放原节点的键值，替换为后继节点的键值
-    free(z->key);
-    free(z->value);
-    z->key = safe_strdup((const char *)del_node->key);
-    z->value = safe_strdup((const char *)del_node->value);
-    if (!z->key || !z->value) {
+    // 先拷贝成功再释放原节点的键值：分配失败时保留原键值，
+    // 至少不会在树里留下 key/value 为 NULL 的节点（后续 strcmp 会崩）
+    char *key_copy = safe_strdup((const char *)del_node->key);
+    char *value_copy = safe_strdup((const char *)del_node->value);
+    if (key_copy && value_copy) {
+      free(z->key);
+      free(z->value);
+      z->key = key_copy;
+      z->value = value_copy;
+    } else {
+      free(key_copy);
+      free(value_copy);
       fprintf(stderr, "copy key/value failed when delete successor\n");
     }
   }
@@ -519,12 +525,13 @@ KvsRbtreeErrCode rbtree_mod(kvs_rbtree_t *inst, const char *key,
     return KVS_RBTREE_ERR_KEY_NOT_EXIST;
   }
 
-  // 释放旧值，拷贝新值
-  free(node->value);
-  node->value = safe_strdup(new_value);
-  if (!node->value) {
+  // 先拷贝成功再释放旧值，避免分配失败时 node->value 变成悬垂指针
+  char *value_copy = safe_strdup(new_value);
+  if (!value_copy) {
     return KVS_RBTREE_ERR_MEM_ALLOC;
   }
+  free(node->value);
+  node->value = value_copy;
 
   return KVS_RBTREE_SUCCESS;
 }
