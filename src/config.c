@@ -93,6 +93,8 @@ static void parse_line(char *line, KvConfig *cfg) {
     cfg->enable_hash = parse_bool_value(value);
   else if (strcmp(key, "ENABLE_SKIPLIST") == 0)
     cfg->enable_skiplist = parse_bool_value(value);
+  else if (strcmp(key, "ENABLE_LIST") == 0)
+    cfg->enable_list = parse_bool_value(value);
   else if (strcmp(key, "ENABLE_SLAVE") == 0)
     cfg->enable_slave = parse_bool_value(value);
   else if (strcmp(key, "SLAVE_OF_IP") == 0) {
@@ -124,6 +126,7 @@ int load_config(const char *config_path) {
   g_config.enable_array = 1;
   g_config.enable_hash = 1;
   g_config.enable_skiplist = 1;
+  g_config.enable_list = 1;
   g_config.port = 6379;
   g_config.max_slaves = 16;
   // Slave 默认配置

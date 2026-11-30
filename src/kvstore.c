@@ -1,5 +1,7 @@
 #include "kvstore.h"
 #include "config.h"
+#include "list.h"
+#include "server.h"
 #include "slave_manager.h"
 #include "traversal.h"
 #ifdef USE_JEMALLOC
@@ -7,6 +9,7 @@
 #else
 #include <malloc.h>
 #endif
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +31,92 @@ kvs_array_t *global_array = NULL;
 kvs_rbtree_t *global_rbtree = NULL;
 kvs_hash_t *global_hash = NULL;
 kvs_skiplist_t *global_skiplist = NULL;
+kvs_list_store_t *global_list = NULL; // List 独立命名空间（FEAT-001）
+
+/* ==========================================================================
+ * 有界 RESP 响应写入器
+ * 处理器拿不到 conn_t，只能拿到 (response, resp_cap)；list 命令可能返回
+ * 任意多的元素，必须保证绝不写越 wbuffer。
+ * ========================================================================== */
+typedef struct {
+  char *buf;
+  int len;
+  int cap;
+  int overflow;
+} resp_writer_t;
+
+static void rw_init(resp_writer_t *w, char *buf, int cap) {
+  w->buf = buf;
+  w->len = 0;
+  w->cap = cap > 0 ? cap : 0;
+  w->overflow = 0;
+  if (w->cap > 0) w->buf[0] = '\0';
+}
+
+static void rw_raw(resp_writer_t *w, const char *s, int n) {
+  if (w->overflow || n <= 0 || !s) return;
+  if (w->len + n >= w->cap) {
+    w->overflow = 1;
+    return;
+  }
+  memcpy(w->buf + w->len, s, n);
+  w->len += n;
+  w->buf[w->len] = '\0';
+}
+
+static void rw_str(resp_writer_t *w, const char *s) {
+  if (!s) return;
+  rw_raw(w, s, (int)strlen(s));
+}
+
+static void rw_fmt(resp_writer_t *w, const char *fmt, ...) {
+  if (w->overflow) return;
+  int avail = w->cap - w->len;
+  if (avail <= 1) {
+    w->overflow = 1;
+    return;
+  }
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(w->buf + w->len, (size_t)avail, fmt, ap);
+  va_end(ap);
+  if (n < 0) {
+    w->overflow = 1;
+    return;
+  }
+  if (n >= avail) {
+    w->len = w->cap - 1;
+    w->overflow = 1;
+    return;
+  }
+  w->len += n;
+}
+
+static void rw_bulk(resp_writer_t *w, const char *data, size_t len) {
+  rw_fmt(w, "$%zu\r\n", len);
+  if (w->overflow) return;
+  rw_raw(w, data, (int)len);
+  rw_raw(w, "\r\n", 2);
+}
+
+/* 解析整数（严格：必须是完整十进制整数，不允许空格/尾部字符） */
+static int parse_llong(const char *s, long long *out) {
+  if (!s || !*s) return -1;
+  errno = 0;
+  char *end = NULL;
+  long long v = strtoll(s, &end, 10);
+  if (errno != 0 || end == s || (end && *end != '\0')) return -1;
+  if (out) *out = v;
+  return 0;
+}
+
+/* redis 风格参数个数错误 */
+static int resp_wrong_args(char *response, int resp_cap, const char *name) {
+  int n = snprintf(response, (size_t)resp_cap,
+                   "-ERR wrong number of arguments for '%s' command\r\n", name);
+  return n > 0 ? n : 0;
+}
+
 
 // 原有kvs_init函数...
 void kvs_init(void) {
@@ -64,12 +153,59 @@ void kvs_init(void) {
     }
     skiplist_creat(global_skiplist);
   }
+  if (g_config.enable_list) {
+    global_list = (kvs_list_store_t *)malloc(sizeof(kvs_list_store_t));
+    if (global_list == NULL) {
+      perror("malloc global_list failed");
+      exit(-1);
+    }
+    if (list_store_init(global_list, LIST_INIT_BUCKETS) != 0) {
+      perror("list_store_init failed");
+      exit(-1);
+    }
+  }
 }
+/* ============================ LRANGE 辅助 ============================ */
+typedef struct {
+  long long count;  /* 已计入的元素个数 */
+  long long used;   /* 已占用的响应字节数 */
+  long long budget; /* 可用预算 */
+} lr_measure_t;
+
+/* 第一遍：统计能放进响应缓冲区的元素个数（保证 RESP 合法，不会写越界） */
+static int lr_measure_cb(const char *value, size_t len, void *ctx) {
+  lr_measure_t *m = (lr_measure_t *)ctx;
+  (void)value;
+  long long need = (long long)len + 24; /* "$<len>\r\n" + 数字位 + "\r\n" 余量 */
+  if (m->used + need > m->budget) return 1; /* 放不下，停止 */
+  m->used += need;
+  m->count++;
+  return 0;
+}
+
+typedef struct {
+  resp_writer_t *w;
+} lr_emit_t;
+
+/* 第二遍：按统计好的区间输出 bulk string */
+static int lr_emit_cb(const char *value, size_t len, void *ctx) {
+  lr_emit_t *e = (lr_emit_t *)ctx;
+  rw_bulk(e->w, value, len);
+  return e->w->overflow ? 1 : 0;
+}
+
 // tokens中是不包括\r\n的
 kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
-                                 char *response) {
-  kvs_result_t result = {0, CLIENT_TYPE_NORMAL};
+                                 char *response, int resp_cap) {
+  kvs_result_t result = {0};
+  result.client_type = CLIENT_TYPE_NORMAL;
   int len_rsp = 0;
+
+  /* 没有可写的响应缓冲区：直接返回，避免空指针写入 */
+  if (response == NULL || resp_cap <= 0) {
+    result.len = 0;
+    return result;
+  }
   response[0] = '\0';
   // printf("msg->%s", msg);
   // printf("tokens[0]=%s\n", tokens[0]);
@@ -79,13 +215,13 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
   int length = 0;
 
   // 参数校验
-  if (tokens == NULL || response == NULL || count == 0 || msg == NULL) {
-    length = sprintf(response, "-ERR invalid params\r\n");
+  if (tokens == NULL || count == 0 || msg == NULL) {
+    length = snprintf(response, (size_t)resp_cap, "-ERR invalid params\r\n");
     result.len = strlen(response);
     return result;
   }
   if (tokens[0] == NULL) {
-    length = sprintf(response, "-ERR empty command\r\n");
+    length = snprintf(response, (size_t)resp_cap, "-ERR empty command\r\n");
     result.len = strlen(response);
     return result;
   }
@@ -109,6 +245,10 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
           (cmd >= KVS_CMD_SKSET &&
            cmd <= KVS_CMD_SKDEL) || // skiplist: SKSET, SKDEL
           (cmd == KVS_CMD_SKMOD) || // skiplist: SKMOD
+          (cmd >= KVS_CMD_LPUSH &&
+           cmd <= KVS_CMD_RPOP) ||    // list: LPUSH, RPUSH, LPOP, RPOP
+          (cmd == KVS_CMD_BLPOP) ||   // list: BLPOP（会弹出元素）
+          (cmd == KVS_CMD_BRPOP) ||   // list: BRPOP（会弹出元素）
           (cmd == SAVE) ||          // SAVE
           (cmd == FLUSHALL)) {      // FLUSHALL
         is_write = 1;
@@ -166,6 +306,11 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       length = sprintf(response, "-KEY NO EXIST\r\n");
     } else {
       int val_len = strlen(result_array);
+      if (val_len + 32 > resp_cap) {
+        length = snprintf(response, (size_t)resp_cap,
+                          "-ERR value too large for response buffer\r\n");
+        break;
+      }
       length = sprintf(response, "$%d\r\n%s\r\n", val_len, result_array);
     }
     break;
@@ -265,6 +410,12 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       length = sprintf(response, "-key no exist\r\n");
     } else {
       int val_len = strlen(result_2);
+      if (val_len + 32 > resp_cap) {
+        length = snprintf(response, (size_t)resp_cap,
+                          "-ERR value too large for response buffer\r\n");
+        free(result_2);
+        break;
+      }
       length = sprintf(response, "$%d\r\n%s\r\n", val_len, result_2);
     }
     free(result_2);
@@ -368,6 +519,11 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       length = sprintf(response, "-ERR no exist\r\n");
     } else {
       int val_len = strlen(result_hash);
+      if (val_len + 32 > resp_cap) {
+        length = snprintf(response, (size_t)resp_cap,
+                          "-ERR value too large for response buffer\r\n");
+        break;
+      }
       length = sprintf(response, "$%d\r\n%s\r\n", val_len, result_hash);
     }
     break;
@@ -465,6 +621,12 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       length = sprintf(response, "-ERR no exist\r\n");
     } else {
       int val_len = strlen(result_sk);
+      if (val_len + 32 > resp_cap) {
+        length = snprintf(response, (size_t)resp_cap,
+                          "-ERR value too large for response buffer\r\n");
+        free(result_sk);
+        break;
+      }
       length = sprintf(response, "$%d\r\n%s\r\n", val_len, result_sk);
     }
     free(result_sk);
@@ -529,6 +691,267 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
     }
     break;
 
+  // ============================ List（FEAT-001） ============================
+  // LPUSH key element [element ...] / RPUSH key element [element ...]
+  case KVS_CMD_LPUSH:
+  case KVS_CMD_RPUSH: {
+    int left = (cmd == KVS_CMD_LPUSH);
+    const char *name = left ? "lpush" : "rpush";
+    if (g_config.enable_slave && is_slave_fd(fd)) {
+      length = snprintf(response, (size_t)resp_cap,
+                        "-READONLY You can't write against a read only "
+                        "replica.\r\n");
+      break;
+    }
+    if (count < 3) {
+      length = resp_wrong_args(response, resp_cap, name);
+      break;
+    }
+    if (count - 2 > KVS_LIST_MAX_TOKENS) {
+      length = snprintf(response, (size_t)resp_cap,
+                        "-ERR too many elements (max %d)\r\n",
+                        KVS_LIST_MAX_TOKENS);
+      break;
+    }
+    if (global_list == NULL) {
+      length = snprintf(response, (size_t)resp_cap,
+                        "-ERR list storage is disabled\r\n");
+      break;
+    }
+
+    uint64_t new_len = 0;
+    int push_ok = 1;
+    /* 按参数顺序逐个插入：LPUSH k a b c => c b a；RPUSH k a b c => a b c */
+    for (int i = 2; i < count; i++) {
+      if (list_push(global_list, tokens[1], tokens[i], strlen(tokens[i]), left,
+                    &new_len) != 0) {
+        push_ok = 0;
+        break;
+      }
+    }
+    if (!push_ok) {
+      length = snprintf(response, (size_t)resp_cap, "-ERR out of memory\r\n");
+      break;
+    }
+    result.need_aof = 1;
+    result.list_pushed = 1; /* 需要唤醒 BLPOP/BRPOP 等待者 */
+    length = snprintf(response, (size_t)resp_cap, ":%llu\r\n",
+                      (unsigned long long)new_len);
+    break;
+  }
+
+  // LPOP key / RPOP key
+  case KVS_CMD_LPOP:
+  case KVS_CMD_RPOP: {
+    int left = (cmd == KVS_CMD_LPOP);
+    const char *name = left ? "lpop" : "rpop";
+    if (g_config.enable_slave && is_slave_fd(fd)) {
+      length = snprintf(response, (size_t)resp_cap,
+                        "-READONLY You can't write against a read only "
+                        "replica.\r\n");
+      break;
+    }
+    if (count != 2) {
+      length = resp_wrong_args(response, resp_cap, name);
+      break;
+    }
+    if (global_list == NULL) {
+      length = snprintf(response, (size_t)resp_cap,
+                        "-ERR list storage is disabled\r\n");
+      break;
+    }
+
+    size_t vlen = 0;
+    char *val = list_pop(global_list, tokens[1], left, &vlen);
+    if (val == NULL) { /* key 不存在或列表为空 */
+      length = snprintf(response, (size_t)resp_cap, "$-1\r\n");
+      break;
+    }
+    if ((int)vlen + 32 > resp_cap) {
+      /* 响应缓冲区放不下：把元素放回原端，保持列表不变 */
+      list_push(global_list, tokens[1], val, vlen, left, NULL);
+      free(val);
+      length = snprintf(response, (size_t)resp_cap,
+                        "-ERR element too large for response buffer\r\n");
+      break;
+    }
+
+    resp_writer_t w;
+    rw_init(&w, response, resp_cap);
+    rw_bulk(&w, val, vlen);
+    free(val);
+    if (w.overflow) {
+      rw_init(&w, response, resp_cap);
+      rw_str(&w, "-ERR response too large\r\n");
+    }
+    result.need_aof = 1;
+    length = w.len;
+    break;
+  }
+
+  // BLPOP key [key ...] timeout / BRPOP key [key ...] timeout
+  case KVS_CMD_BLPOP:
+  case KVS_CMD_BRPOP: {
+    int left = (cmd == KVS_CMD_BLPOP);
+    const char *name = left ? "blpop" : "brpop";
+    if (g_config.enable_slave && is_slave_fd(fd)) {
+      length = snprintf(response, (size_t)resp_cap,
+                        "-READONLY You can't write against a read only "
+                        "replica.\r\n");
+      break;
+    }
+    if (count < 3) {
+      length = resp_wrong_args(response, resp_cap, name);
+      break;
+    }
+    if (global_list == NULL) {
+      length = snprintf(response, (size_t)resp_cap,
+                        "-ERR list storage is disabled\r\n");
+      break;
+    }
+
+    long long timeout_s = 0;
+    if (parse_llong(tokens[count - 1], &timeout_s) != 0 || timeout_s < 0) {
+      length = snprintf(response, (size_t)resp_cap,
+                        "-ERR value is not an integer or out of range\r\n");
+      break;
+    }
+    int key_cnt = count - 2;
+    if (key_cnt > MAX_BLOCK_KEYS) {
+      length = snprintf(response, (size_t)resp_cap,
+                        "-ERR too many keys (max %d)\r\n", MAX_BLOCK_KEYS);
+      break;
+    }
+
+    /* 1) 按参数顺序找第一个非空列表，立即弹出 */
+    int served = 0;
+    for (int i = 1; i < count - 1; i++) {
+      size_t vlen = 0;
+      if (!list_exists_nonempty(global_list, tokens[i])) continue;
+      char *val = list_pop(global_list, tokens[i], left, &vlen);
+      if (val == NULL) continue;
+
+      int klen = (int)strlen(tokens[i]);
+      if ((int)vlen + klen + 64 > resp_cap) {
+        list_push(global_list, tokens[i], val, vlen, left, NULL);
+        free(val);
+        length = snprintf(response, (size_t)resp_cap,
+                          "-ERR element too large for response buffer\r\n");
+        served = 1;
+        break;
+      }
+
+      resp_writer_t w;
+      rw_init(&w, response, resp_cap);
+      rw_str(&w, "*2\r\n");
+      rw_bulk(&w, tokens[i], (size_t)klen);
+      rw_bulk(&w, val, vlen);
+      free(val);
+      if (w.overflow) {
+        rw_init(&w, response, resp_cap);
+        rw_str(&w, "-ERR response too large\r\n");
+      }
+      /* AOF 中不能出现 BLPOP（回放会阻塞），改写为等价的 LPOP/RPOP */
+      result.aof_cmd = left ? "lpop" : "rpop";
+      result.aof_key = tokens[i];
+      result.need_aof = 0;
+      length = w.len;
+      served = 1;
+      break;
+    }
+    if (served) break;
+
+    /* 2) 无数据：从节点上来自 Master 的复制连接不阻塞（否则复制流停摆） */
+    if (g_config.enable_slave && g_slave_fd >= 0 && fd == g_slave_fd) {
+      length = snprintf(response, (size_t)resp_cap, "*-1\r\n");
+      break;
+    }
+
+    /* 3) 挂起连接，等 push 唤醒或超时 */
+    int64_t timeout_ms = 0;
+    if (timeout_s > 0) {
+      if (timeout_s > 31536000LL) timeout_s = 31536000LL; /* 上限 1 年，防溢出 */
+      timeout_ms = (int64_t)timeout_s * 1000;
+    }
+    if (conn_block_on_keys(fd, &tokens[1], key_cnt, left, timeout_ms) != 0) {
+      length = snprintf(response, (size_t)resp_cap,
+                        "-ERR cannot block on this connection\r\n");
+      break;
+    }
+    /* 阻塞期间不产生任何响应（关键） */
+    result.no_reply = 1;
+    length = 0;
+    break;
+  }
+
+  // LLEN key
+  case KVS_CMD_LLEN: {
+    if (count != 2) {
+      length = resp_wrong_args(response, resp_cap, "llen");
+      break;
+    }
+    uint64_t n = 0;
+    if (global_list) list_len(global_list, tokens[1], &n);
+    length = snprintf(response, (size_t)resp_cap, ":%llu\r\n",
+                      (unsigned long long)n);
+    break;
+  }
+
+  // LRANGE key start stop
+  case KVS_CMD_LRANGE: {
+    if (count != 4) {
+      length = resp_wrong_args(response, resp_cap, "lrange");
+      break;
+    }
+    long long start = 0, stop = 0;
+    if (parse_llong(tokens[2], &start) != 0 ||
+        parse_llong(tokens[3], &stop) != 0) {
+      length = snprintf(response, (size_t)resp_cap,
+                        "-ERR value is not an integer or out of range\r\n");
+      break;
+    }
+
+    uint64_t total = 0;
+    if (global_list) list_len(global_list, tokens[1], &total);
+    if (total == 0) {
+      length = snprintf(response, (size_t)resp_cap, "*0\r\n");
+      break;
+    }
+
+    long long llen = (long long)total;
+    long long s = start, e = stop;
+    if (s < 0) s += llen; /* 负索引：-1 表示最后一个 */
+    if (e < 0) e += llen;
+    if (s < 0) s = 0;
+    if (e < 0 || s > e || s >= llen) { /* 越界自动裁剪 */
+      length = snprintf(response, (size_t)resp_cap, "*0\r\n");
+      break;
+    }
+    if (e >= llen) e = llen - 1;
+
+    /* 第一遍：在 resp_cap 预算内确定能返回多少个元素，保证 RESP 合法 */
+    lr_measure_t m = {0, 0, (long long)resp_cap - 64};
+    list_range(global_list, tokens[1], s, e, lr_measure_cb, &m);
+    if (m.count == 0) {
+      length = snprintf(response, (size_t)resp_cap,
+                        "-ERR element too large for response buffer\r\n");
+      break;
+    }
+
+    /* 第二遍：输出 *count + bulk strings */
+    resp_writer_t w;
+    rw_init(&w, response, resp_cap);
+    rw_fmt(&w, "*%lld\r\n", m.count);
+    lr_emit_t em = {&w};
+    list_range(global_list, tokens[1], s, s + m.count - 1, lr_emit_cb, &em);
+    if (w.overflow) {
+      rw_init(&w, response, resp_cap);
+      rw_str(&w, "-ERR response too large\r\n");
+    }
+    length = w.len;
+    break;
+  }
+
   // SAVE
   case SAVE: {
     if (count != 1) {
@@ -564,37 +987,34 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
         {"skmod", 3, "write", 1, 1, 1},    {"skexist", 2, "readonly", 1, 1, 1},
         {"save", 1, "write", 0, 0, 0},     {"command", 0, "readonly", 0, 0, 0},
         {"flushall", 1, "write", 0, 0, 0}, {"dbcount", 1, "readonly", 0, 0, 0},
-        {"ping", -1, "readonly", 0, 0, 0}, {"config", -2, "readonly", 0, 0, 0}};
+        {"ping", -1, "readonly", 0, 0, 0}, {"config", -2, "readonly", 0, 0, 0},
+        // list（FEAT-001）
+        {"lpush", -3, "write", 1, 1, 1},   {"rpush", -3, "write", 1, 1, 1},
+        {"lpop", 2, "write", 1, 1, 1},     {"rpop", 2, "write", 1, 1, 1},
+        {"blpop", -3, "write", 1, -2, 1},  {"brpop", -3, "write", 1, -2, 1},
+        {"llen", 2, "readonly", 1, 1, 1},  {"lrange", 4, "readonly", 1, 1, 1}};
     int cmd_count = sizeof(cmd_info) / sizeof(cmd_info[0]);
 
-    length = sprintf(response, "*%d\r\n", cmd_count);
+    resp_writer_t w;
+    rw_init(&w, response, resp_cap);
+    rw_fmt(&w, "*%d\r\n", cmd_count);
 
-    for (int i = 0; i < cmd_count; i++) {
+    for (int i = 0; i < cmd_count && !w.overflow; i++) {
       // 6 个元素：name, arity, flags, first-key, last-key, step
-      length += sprintf(response + length, "*6\r\n");
-
-      // name
-      int name_len = strlen(cmd_info[i].name);
-      length += sprintf(response + length, "$%d\r\n%s\r\n", name_len,
-                        cmd_info[i].name);
-
-      // arity
-      length += sprintf(response + length, ":%d\r\n", cmd_info[i].arity);
-
-      // flags (array of strings)
-      int flag_len = strlen(cmd_info[i].flags);
-      length += sprintf(response + length, "*1\r\n$%d\r\n%s\r\n", flag_len,
-                        cmd_info[i].flags);
-
-      // first-key
-      length += sprintf(response + length, ":%d\r\n", cmd_info[i].first_key);
-
-      // last-key
-      length += sprintf(response + length, ":%d\r\n", cmd_info[i].last_key);
-
-      // step
-      length += sprintf(response + length, ":%d\r\n", cmd_info[i].step);
+      rw_str(&w, "*6\r\n");
+      rw_bulk(&w, cmd_info[i].name, strlen(cmd_info[i].name));
+      rw_fmt(&w, ":%d\r\n", cmd_info[i].arity);
+      rw_str(&w, "*1\r\n");
+      rw_bulk(&w, cmd_info[i].flags, strlen(cmd_info[i].flags));
+      rw_fmt(&w, ":%d\r\n", cmd_info[i].first_key);
+      rw_fmt(&w, ":%d\r\n", cmd_info[i].last_key);
+      rw_fmt(&w, ":%d\r\n", cmd_info[i].step);
     }
+    if (w.overflow) {
+      rw_init(&w, response, resp_cap);
+      rw_str(&w, "-ERR command table too large for response buffer\r\n");
+    }
+    length = w.len;
     break;
   }
   case SYNC: {
@@ -648,6 +1068,11 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       break;
     }
     int echo_len = strlen(tokens[1]);
+    if (echo_len + 32 > resp_cap) {
+      length = snprintf(response, (size_t)resp_cap,
+                        "-ERR value too large for response buffer\r\n");
+      break;
+    }
     length = sprintf(response, "$%d\r\n%s\r\n", echo_len, tokens[1]);
     break;
   }
@@ -671,6 +1096,11 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
     if (g_config.enable_skiplist) {
       skiplist_destory(global_skiplist);
       skiplist_creat(global_skiplist);
+    }
+    /* List：释放全部链表节点与索引 */
+    if (global_list) {
+      list_store_destroy(global_list);
+      list_store_init(global_list, LIST_INIT_BUCKETS);
     }
     // 强制归还 free 的内存给 OS，降低 RSS
     #ifdef USE_JEMALLOC
@@ -700,11 +1130,14 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
     int rbtree_cnt = global_rbtree ? global_rbtree->count : 0;
     int hash_cnt = global_hash ? global_hash->count : 0;
     int skiplist_cnt = global_skiplist ? global_skiplist->count : 0;
-    int total = array_cnt + rbtree_cnt + hash_cnt + skiplist_cnt;
+    int list_cnt = global_list ? (int)list_key_count(global_list) : 0;
+    int total = array_cnt + rbtree_cnt + hash_cnt + skiplist_cnt + list_cnt;
     char info[256];
-    int info_len = snprintf(
-        info, sizeof(info), "array:%d rbtree:%d hash:%d skiplist:%d total:%d",
-        array_cnt, rbtree_cnt, hash_cnt, skiplist_cnt, total);
+    int info_len = snprintf(info, sizeof(info),
+                            "array:%d rbtree:%d hash:%d skiplist:%d list:%d "
+                            "total:%d",
+                            array_cnt, rbtree_cnt, hash_cnt, skiplist_cnt,
+                            list_cnt, total);
     length = sprintf(response, "$%d\r\n%s\r\n", info_len, info);
     break;
   }
@@ -717,7 +1150,8 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
     if (count >= 3 && strcasecmp(tokens[1], "GET") == 0) {
       const char *param = tokens[2];
       if (strcasecmp(param, "maxmemory") == 0) {
-        length = sprintf(response, "*2\r\n$10\r\nmaxmemory\r\n$3\r\n0\r\n");
+        /* "maxmemory" 是 9 字节（原 $10 会让 redis-cli 解析错位） */
+        length = sprintf(response, "*2\r\n$9\r\nmaxmemory\r\n$1\r\n0\r\n");
       } else if (strcasecmp(param, "save") == 0) {
         length = sprintf(response, "*2\r\n$4\r\nsave\r\n$0\r\n\r\n");
       } else if (strcasecmp(param, "appendonly") == 0) {
@@ -738,7 +1172,8 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
 
   // 兜底：任何分支都不允许返回空响应。
   // 空响应会让 reactor 入队一个 0 字节的 send 项，客户端收不到任何字节、一直阻塞。
-  if (response[0] == '\0') {
+  // 例外：BLPOP/BRPOP 已挂起为阻塞态（no_reply），此时本来就不能回包。
+  if (response[0] == '\0' && !result.no_reply) {
     length = sprintf(response, "-ERR empty response\r\n");
   }
 

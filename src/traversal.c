@@ -3,6 +3,7 @@
 #include "hash.h"
 #include "iouringTodesk.h"
 #include "kvstore.h"
+#include "list.h"
 #include "rbtree.h"
 #include "skiplist.h"
 #include <fcntl.h>
@@ -16,6 +17,7 @@ extern kvs_array_t *global_array;
 extern kvs_rbtree_t *global_rbtree;
 extern kvs_hash_t *global_hash;
 extern kvs_skiplist_t *global_skiplist;
+extern kvs_list_store_t *global_list;
 
 typedef struct KvInf {
   char *type_name;
@@ -330,6 +332,29 @@ static void rdb_buf_kv(RdbBuf *buf, const char *key, const char *value) {
   rdb_buf_write(buf, value, vlen);
 }
 
+/*
+ * 写入一条列表（FEAT-001）：
+ *   [4B klen][4B 元素个数][key][4B elen][elem bytes] × 元素个数
+ * 元素按 head → tail 顺序写入，恢复时用 RPUSH 追加即可保持顺序。
+ */
+static void rdb_buf_list_entry(const char *key, const kvs_list_t *list,
+                               void *ctx) {
+  RdbBuf *buf = (RdbBuf *)ctx;
+  if (!buf || !key || !list) return;
+  uint32_t klen = (uint32_t)strlen(key);
+  uint32_t nelem = (uint32_t)list->len;
+  rdb_buf_ensure(buf, 8 + klen);
+  rdb_buf_write(buf, &klen, 4);
+  rdb_buf_write(buf, &nelem, 4);
+  rdb_buf_write(buf, key, klen);
+  for (list_node_t *n = list->head; n; n = n->next) {
+    uint32_t elen = (uint32_t)n->len;
+    rdb_buf_ensure(buf, 4 + elen);
+    rdb_buf_write(buf, &elen, 4);
+    if (elen > 0) rdb_buf_write(buf, n->value, elen);
+  }
+}
+
 // RDB 异步写入上下文
 typedef struct {
   char *buf;
@@ -415,6 +440,16 @@ int dump_all_to_disk(void) {
         rdb_buf_kv(&buf, inf->key[i], inf->value[i]);
       free_kvinf(inf);
     }
+  }
+
+  // List（FEAT-001）：每个 key 一条记录，元素按 head→tail 顺序写入
+  if (g_config.enable_list && global_list) {
+    char header[64];
+    int hlen = sprintf(header, "list %llu\n",
+                       (unsigned long long)list_key_count(global_list));
+    rdb_buf_ensure(&buf, hlen);
+    rdb_buf_write(&buf, header, hlen);
+    list_foreach(global_list, rdb_buf_list_entry, &buf);
   }
 
   // 空数据直接返回
