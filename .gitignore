@@ -30,6 +30,9 @@ jemalloc-5.3.1/
 netassit.py
 pytest.py
 
+# 本地测试运行目录（服务日志/pid/临时 RDB/AOF）
+test/run/
+
 # VSCode 配置
 .vscode/
 
@@ -52,3 +55,8 @@ noje
 redis*
 *.py
 kv*
+# ===================== FEAT-001 List 验收脚本 =====================
+# 例外：List 验收脚本需要入库（必须写在 *.py 之后才能生效）
+!test/test_list_acceptance.py
+!test/test_list_persist.py
+!test/test_list_vs_redis.py

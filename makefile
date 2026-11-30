@@ -31,6 +31,19 @@ test:
 bench:
 	gcc -O2 test/benchmark.c -o test/benchmark
 
+# ===================== List 单元测试（FEAT-001） =====================
+list-unit:
+	$(CC) -O2 -g $(SRC)list.c test/test_list_unit.c -I $(Include_path) -o $(BUILD)test_list_unit
+	./$(BUILD)test_list_unit
+
+list-unit-asan:
+	$(CC) -O1 -g -fsanitize=address -fno-omit-frame-pointer $(SRC)list.c 		test/test_list_unit.c -I $(Include_path) -o $(BUILD)test_list_unit_asan
+	ASAN_OPTIONS=detect_leaks=1 ./$(BUILD)test_list_unit_asan
+
+# 功能 / 并发 / 持久化验收（自动起停服务，端口 6390/6395）
+test-list: kvstore
+	./scripts/run_list_tests.sh
+
 # ===================== eBPF 增量同步 =====================
 ebpf: $(EBPF_BUILD)ebpf_inc_sync.o $(EBPF_BUILD)ebpf_forwarder_main
 	@echo "eBPF 编译完成！（BPF程序 + forwarder）"
