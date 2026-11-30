@@ -132,8 +132,10 @@ static char resp_buf[RESP_BUF_SIZE];
 int resp_buf_len = 0;
 /* 写指令列表（与 eBPF 内核态保持一致） */
 static const char *write_cmds[] = {
-    "set",  "del",  "mod",  "rset",  "rdel",  "rmod",
-    "hset", "hdel", "hmod", "skset", "skdel", "skmod",
+    "set",  "del",   "mod",   "rset",  "rdel",   "rmod",
+    "hset", "hdel",  "hmod",  "skset", "skdel",  "skmod",
+    /* List（FEAT-001）：POP 同样会改变数据，必须转发 */
+    "lpush", "rpush", "lpop", "rpop",  "blpop",  "brpop",
 };
 #define WRITE_CMD_COUNT (sizeof(write_cmds) / sizeof(write_cmds[0]))
 /*

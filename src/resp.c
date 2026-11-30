@@ -75,14 +75,16 @@ int matchCommand(const char *cmd, StoreType *type) {
   if (idx < 0) return -1;
 
   // 判定存储类型
-  if (idx < 5)
-    *type = STORE_ARRAY;
-  else if (idx < 10)
-    *type = STORE_RBTREE;
-  else if (idx < 15)
-    *type = STORE_HASH;
-  else
+  if (idx >= KVS_CMD_LPUSH && idx <= KVS_CMD_LRANGE)
+    *type = STORE_LIST;
+  else if (idx >= KVS_CMD_SKSET && idx <= KVS_CMD_SKEXIST)
     *type = STORE_SKIPLIST;
+  else if (idx >= KVS_CMD_HSET && idx <= KVS_CMD_HEXIST)
+    *type = STORE_HASH;
+  else if (idx >= KVS_CMD_RSET && idx <= KVS_CMD_REXIST)
+    *type = STORE_RBTREE;
+  else
+    *type = STORE_ARRAY;
   return idx;
 }
 
@@ -119,18 +121,27 @@ static int parseInlineCommand(const char *buf, int bufLen, char **outCmd,
   char *saveptr = NULL;
   char *token = strtok_r(line, " \t", &saveptr);
   int first = 1;
+  int overflow = 0;
   while (token != NULL) {
-    char *tbuf = tokenPoolAlloc(strlen(token));
-    if (tbuf == NULL)
-      tbuf = strdup(token);
-    else
-      strcpy(tbuf, token);
-
-    if (first) {
-      *outCmd = tbuf;
-      first = 0;
+    /* 参数个数保护：tokens[20] 最多容纳 19 个参数。
+     * 超限时不再分配 token，但必须继续消费整行，否则客户端会等不到回包。 */
+    if (!first && (*paramCnt >= PARSE_MAX_PARAMS || overflow)) {
+      overflow = 1;
     } else {
-      params[(*paramCnt)++] = tbuf;
+      char *tbuf = tokenPoolAlloc((int)strlen(token));
+      if (tbuf == NULL)
+        tbuf = strdup(token);
+      else
+        strcpy(tbuf, token);
+
+      if (tbuf == NULL) {
+        overflow = 1; /* 内存不足也按超限处理，避免悬挂 */
+      } else if (first) {
+        *outCmd = tbuf;
+        first = 0;
+      } else {
+        params[(*paramCnt)++] = tbuf;
+      }
     }
     token = strtok_r(NULL, " \t", &saveptr);
   }
@@ -143,6 +154,13 @@ static int parseInlineCommand(const char *buf, int bufLen, char **outCmd,
   if (consumed < bufLen && buf[consumed] == '\n')
     consumed++;
 
+  if (overflow) {
+    /* 返回负的已消费字节数，由上层回 -ERR 并推进读指针 */
+    tokenPoolFreeAll(*outCmd, params, *paramCnt);
+    *outCmd = NULL;
+    *paramCnt = 0;
+    return -consumed;
+  }
   return consumed;
 }
 
@@ -169,6 +187,9 @@ int parseRespKvOnePass(const char *buf, int bufLen, char **outCmd,
   int totalArgs = parseInt((char **)&p);
   if (totalArgs <= 0)
     return -1;
+  /* 元素个数上限：1 个命令名 + 最多 PARSE_MAX_PARAMS 个参数。
+   * 超限命令也必须完整消费，再交由上层回 -ERR，不能静默丢弃。 */
+  int overflow = (totalArgs > PARSE_MAX_PARAMS + 1);
   /* 跳过 \r\n */
   if (p + 2 > end) return 0;
   skipCrlf((char **)&p);
@@ -183,19 +204,31 @@ int parseRespKvOnePass(const char *buf, int bufLen, char **outCmd,
     if (p + 2 > end) return 0;
     skipCrlf((char **)&p);
     if (p + len > end) return 0;  /* 数据不完整 */
-    /* 分配 token 并拷贝 */
-    char *tbuf = tokenPoolAlloc(len);
-    if (tbuf == NULL)
-      tbuf = malloc(len + 1);
-    memcpy(tbuf, p, len);
-    tbuf[len] = '\0';
-    if (i == 0)
-      *outCmd = tbuf;
-    else
-      params[(*paramCnt)++] = tbuf;
+    if (overflow || (i > 0 && *paramCnt >= PARSE_MAX_PARAMS)) {
+      overflow = 1; /* 超限：只消费字节，不分配 token */
+    } else {
+      /* 分配 token 并拷贝 */
+      char *tbuf = tokenPoolAlloc(len);
+      if (tbuf == NULL)
+        tbuf = malloc(len + 1);
+      if (tbuf == NULL) return -1; /* OOM */
+      memcpy(tbuf, p, len);
+      tbuf[len] = '\0';
+      if (i == 0)
+        *outCmd = tbuf;
+      else
+        params[(*paramCnt)++] = tbuf;
+    }
     p += len;
     if (p + 2 > end) return 0;
     skipCrlf((char **)&p);
+  }
+
+  if (overflow) {
+    tokenPoolFreeAll(*outCmd, params, *paramCnt);
+    *outCmd = NULL;
+    *paramCnt = 0;
+    return -(int)(p - buf); /* 负的已消费字节数：上层回 -ERR */
   }
 
   int cmdIdx = matchCommand(*outCmd, type);

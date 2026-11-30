@@ -35,12 +35,19 @@ enum {
   FILE_SKDEL,
   FILE_SKMOD,
 
+  // List 结构指令（FEAT-001）
+  FILE_LPUSH,
+  FILE_RPUSH,
+  FILE_LPOP,
+  FILE_RPOP,
+
   FILE_CMD_MAX // 指令总数（用于循环匹配）
 };
 // 【必须配套】指令名称数组（和上面枚举一一对应）
 const char *file_command[] = {"set",  "del",   "mod",   "rset",
                               "rdel", "rmod",  "hset",  "hdel",
-                              "hmod", "skset", "skdel", "skmod"};
+                              "hmod", "skset", "skdel", "skmod",
+                              "lpush", "rpush", "lpop",  "rpop"};
 /**
  * @brief 初始化：仅打开文件 + 保存基础信息（只open一次）
  * @param filename 文件名
@@ -139,9 +146,9 @@ int map_file_to_struct(file_content_t *fc) {
  * tokens[2]=value）
  * @return 0 执行完成
  */
-static int mmapProtocal(char *tokens[]) {
+static int mmapProtocal(char *tokens[], int token_cnt) {
   // 安全校验
-  if (tokens == NULL || tokens[0] == NULL) {
+  if (tokens == NULL || tokens[0] == NULL || token_cnt < 1) {
     fprintf(stderr, "mmap恢复：无效指令参数\n");
     return -1;
   }
@@ -199,6 +206,26 @@ static int mmapProtocal(char *tokens[]) {
   case FILE_SKMOD:
     skiplist_mod(global_skiplist, tokens[1], tokens[2]);
     break;
+
+  // List（FEAT-001）：LPUSH/RPUSH 多参数循环插入
+  case FILE_LPUSH:
+  case FILE_RPUSH: {
+    int left = (cmd == FILE_LPUSH);
+    if (token_cnt < 3 || global_list == NULL) break;
+    for (int i = 2; i < token_cnt; i++) {
+      if (tokens[i])
+        list_push(global_list, tokens[1], tokens[i], strlen(tokens[i]), left, NULL);
+    }
+    break;
+  }
+  // 弹出并丢弃：按记录的方向弹出
+  case FILE_LPOP:
+  case FILE_RPOP: {
+    int left = (cmd == FILE_LPOP);
+    if (token_cnt < 2 || global_list == NULL) break;
+    free(list_pop(global_list, tokens[1], left, NULL));
+    break;
+  }
 
   default:
     fprintf(stderr, "mmap恢复：不支持的指令 -> %s\n", tokens[0]);
@@ -259,7 +286,7 @@ int AOF_commands_from_mmap(file_content_t *fc) {
     int remaining = total_size - processed;
 
     char *cmd = NULL;
-    char *params[10] = {0};
+    char *params[PARSE_MAX_PARAMS] = {0};
     int paramCnt = 0;
     StoreType type;
 
@@ -270,6 +297,8 @@ int AOF_commands_from_mmap(file_content_t *fc) {
       break;
     if (consumed < 0) {
       fprintf(stderr, "❌ 指令格式错误，终止执行\n");
+      free(cmd);
+      for (int i = 0; i < paramCnt; i++) free(params[i]);
       return -1;
     }
 
@@ -278,7 +307,7 @@ int AOF_commands_from_mmap(file_content_t *fc) {
     for (int i = 0; i < paramCnt; i++)
       tokens[i + 1] = params[i];
 
-    mmapProtocal(tokens);
+    mmapProtocal(tokens, paramCnt + 1);
 
     free(cmd);
     for (int i = 0; i < paramCnt; i++)
@@ -332,7 +361,8 @@ int snapshot_restore_from_mmap(file_content_t *fc) {
               (strcmp(type_buf, "array") == 0 ||
                strcmp(type_buf, "rbtree") == 0 ||
                strcmp(type_buf, "hash") == 0 ||
-               strcmp(type_buf, "skiplist") == 0)) {
+               strcmp(type_buf, "skiplist") == 0 ||
+               strcmp(type_buf, "list") == 0)) {
             strncpy(current_type, type_buf, sizeof(current_type) - 1);
             pos = (size_t)(line_end - data + 1);
             is_type_line = 1;
@@ -358,7 +388,7 @@ int snapshot_restore_from_mmap(file_content_t *fc) {
     uint32_t vlen = *(uint32_t *)(data + pos + 4);
     pos += 8;
 
-    if (klen > 4096 || vlen > 4096) {
+    if (klen > 4096 || (vlen > 4096 && strcmp(current_type, "list") != 0)) {
       fprintf(stderr, "错误：key或value长度异常 klen=%u vlen=%u\n", klen, vlen);
       return -1;
     }
@@ -371,6 +401,31 @@ int snapshot_restore_from_mmap(file_content_t *fc) {
     char key[4097] = {0};
     memcpy(key, data + pos, klen);
     pos += klen;
+
+    /* List 段格式：[4B klen][4B nelem][key][4B elen][elem] * nelem
+     * 其中 vlen 字段被复用为元素个数 */
+    if (strcmp(current_type, "list") == 0) {
+      uint32_t nelem = vlen;
+      if (nelem > 1000000) {
+        fprintf(stderr, "错误：list元素个数异常 nelem=%u\n", nelem);
+        return -1;
+      }
+      for (uint32_t i = 0; i < nelem; i++) {
+        if (pos + 4 > size) {
+          fprintf(stderr, "错误：list元素长度不完整\n");
+          return -1;
+        }
+        uint32_t elen = *(uint32_t *)(data + pos);
+        pos += 4;
+        if (elen > 4096 || pos + elen > size) {
+          fprintf(stderr, "错误：list元素数据不完整 elen=%u\n", elen);
+          return -1;
+        }
+        list_push(global_list, key, data + pos, elen, 0, NULL);
+        pos += elen;
+      }
+      continue;
+    }
 
     // 读取 value
     if (pos + vlen > size) {

@@ -10,6 +10,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +23,14 @@
 
 #define CONNECTION_SIZE 1024
 #define MAX_PORTS 1
+
+/*
+ * 单条命令响应预留的最小空间：小于此值先 flush 再解析，避免大响应写爆 wbuffer。
+ * 取 4KB：保证 COMMAND 表（约 2.1KB）与 GET/LRANGE 的中等响应有足够空间；
+ * 超过的部分由各命令的 resp_cap 保护逻辑返回错误，绝不越界写。
+ */
+#define RESP_MIN_RESERVE 4096
+
 extern file_content_t *kvs_log;
 extern file_content_t *Icr_log;
 int accept_cb(int fd);
@@ -35,9 +44,306 @@ int g_slave_fd =
 
 struct conn conn_list[CONNECTION_SIZE] = {0};
 
+/* ========================================================================
+ * 阻塞等待链表（FEAT-001 §5.3）
+ * 单线程 reactor 内无需加锁：FIFO 头插尾取，保证先阻塞者先被服务
+ * ====================================================================== */
+static conn_t *g_blocked_head = NULL;
+static conn_t *g_blocked_tail = NULL;
+/* 本轮是否有 push 发生，需要在事件循环末尾唤醒等待者 */
+static int g_ready_pending = 0;
+
+static int64_t now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* 当前发送队列末尾的缓冲区偏移（新响应从这里开始写） */
+static int conn_tail_off(conn_t *c) {
+  if (c->send_queue_cnt <= 0) return 0;
+  int last = c->send_queue_tail - 1;
+  if (last < 0) last = MAX_SEND_QUEUE - 1;
+  return (int)(c->send_off_queue[last] + c->send_len_queue[last]);
+}
+
+static int conn_queue_push(conn_t *c, int off, int len) {
+  if (c->send_queue_cnt >= MAX_SEND_QUEUE) return -1;
+  if (off < 0 || len < 0 || off + len > BUFFER_LENGTH) return -1;
+  c->send_off_queue[c->send_queue_tail] = (uint32_t)off;
+  c->send_len_queue[c->send_queue_tail] = (uint32_t)len;
+  c->send_queue_tail = (c->send_queue_tail + 1) % MAX_SEND_QUEUE;
+  c->send_queue_cnt++;
+  return 0;
+}
+
+static void close_conn(int fd);
+
+/* 把一段固定错误响应放入发送队列（用于协议层错误，不带业务处理） */
+static int conn_reply_static(conn_t *c, const char *s) {
+  int off = conn_tail_off(c);
+  int len = (int)strlen(s);
+  if (off + len > BUFFER_LENGTH) return -1;
+  if (conn_queue_push(c, off, len) != 0) return -1;
+  memcpy(c->wbuffer + off, s, len);
+  return 0;
+}
+
+/* 从阻塞链表摘除并释放拷贝的 key（不碰 epoll） */
+static void conn_block_detach(conn_t *c) {
+  if (c->state != CONN_BLOCKED) return;
+
+  if (c->block_prev)
+    c->block_prev->block_next = c->block_next;
+  else
+    g_blocked_head = c->block_next;
+  if (c->block_next)
+    c->block_next->block_prev = c->block_prev;
+  else
+    g_blocked_tail = c->block_prev;
+
+  for (int i = 0; i < c->block_key_cnt; i++) {
+    free(c->block_keys[i]);
+    c->block_keys[i] = NULL;
+  }
+  c->block_key_cnt = 0;
+  c->block_deadline_ms = 0;
+  c->block_next = NULL;
+  c->block_prev = NULL;
+  c->state = CONN_IDLE;
+}
+
+/*
+ * 更新连接的 epoll 关注事件：
+ *   - 正常态：EPOLLIN（有响应待发时加 EPOLLOUT）
+ *   - 阻塞态：额外关注 EPOLLRDHUP，用于及时感知断开
+ */
+static void conn_update_events(int fd) {
+  if (fd < 0 || fd >= CONNECTION_SIZE) return;
+  conn_t *c = &conn_list[fd];
+  if (c->fd != fd) return;
+
+  int ev = EPOLLIN;
+  if (c->state == CONN_BLOCKED) ev |= EPOLLRDHUP;
+  if (c->send_queue_cnt > 0) ev |= EPOLLOUT;
+  set_event(fd, ev, 0);
+}
+
+/* 解除阻塞：摘链 + 释放 key + 恢复事件 */
+static void conn_unblock(conn_t *c) {
+  if (c->state != CONN_BLOCKED) return;
+  int fd = c->fd;
+  conn_block_detach(c);
+  conn_update_events(fd);
+}
+
+/*
+ * 把连接挂起为阻塞态（由 kvs_filter_protocol 的 BLPOP/BRPOP 分支调用）。
+ * keys 会在内部拷贝，调用方无需保留。
+ */
+int conn_block_on_keys(int fd, char *const keys[], int key_cnt, int is_left,
+                       int64_t timeout_ms) {
+  if (fd < 0 || fd >= CONNECTION_SIZE) return -1;
+  if (key_cnt <= 0 || key_cnt > MAX_BLOCK_KEYS) return -1;
+
+  conn_t *c = &conn_list[fd];
+  if (c->fd != fd || c->state == CONN_BLOCKED) return -1;
+
+  for (int i = 0; i < key_cnt; i++) {
+    if (!keys[i]) {
+      for (int j = 0; j < i; j++) free(c->block_keys[j]);
+      for (int j = 0; j <= i; j++) c->block_keys[j] = NULL;
+      return -1;
+    }
+    c->block_keys[i] = (char *)malloc(strlen(keys[i]) + 1);
+    if (!c->block_keys[i]) {
+      for (int j = 0; j <= i; j++) {
+        free(c->block_keys[j]);
+        c->block_keys[j] = NULL;
+      }
+      return -1;
+    }
+    strcpy(c->block_keys[i], keys[i]);
+  }
+  c->block_key_cnt = key_cnt;
+  c->block_is_left = is_left ? 1 : 0;
+  c->block_deadline_ms =
+      (timeout_ms > 0) ? (now_ms() + timeout_ms) : 0; /* 0 = 永久 */
+
+  /* FIFO：从尾部入链 */
+  c->block_next = NULL;
+  c->block_prev = g_blocked_tail;
+  if (g_blocked_tail)
+    g_blocked_tail->block_next = c;
+  else
+    g_blocked_head = c;
+  g_blocked_tail = c;
+  c->state = CONN_BLOCKED;
+
+  conn_update_events(fd);
+  return 0;
+}
+
+/* epoll_wait 的超时：取最近的 deadline（ms），兜底上限 1000ms */
+static int blocked_wait_timeout(void) {
+  int64_t now = now_ms();
+  int64_t best = -1;
+  for (conn_t *c = g_blocked_head; c; c = c->block_next) {
+    if (c->block_deadline_ms <= 0) continue; /* 永久阻塞 */
+    int64_t d = c->block_deadline_ms - now;
+    if (d < 0) d = 0;
+    if (best < 0 || d < best) best = d;
+  }
+  if (best < 0) return -1;
+  if (best > 1000) best = 1000;
+  return (int)best;
+}
+
+/* 给阻塞超时的连接回 *-1 并解除阻塞 */
+static void blocked_expire(void) {
+  static const char nil_reply[] = "*-1\r\n";
+  int64_t now = now_ms();
+  conn_t *c = g_blocked_head;
+  while (c) {
+    conn_t *next = c->block_next;
+    if (c->block_deadline_ms > 0 && c->block_deadline_ms <= now) {
+      int fd = c->fd;
+      int base = conn_tail_off(c);
+      int len = (int)sizeof(nil_reply) - 1;
+      if (base + len <= BUFFER_LENGTH && conn_queue_push(c, base, len) == 0) {
+        memcpy(c->wbuffer + base, nil_reply, len);
+        conn_unblock(c);
+      } else {
+        /* 队列满等极端情况：直接断开，避免客户端永久悬挂 */
+        close_conn(fd);
+      }
+    }
+    c = next;
+  }
+}
+
+/*
+ * 把一条“改写后”的写命令写入 AOF（BLPOP/BRPOP 不能原样回放，会阻塞）。
+ * 形如：*2\r\n$4\r\nLPOP\r\n$<klen>\r\n<key>\r\n
+ */
+static void aof_write_rewritten(const char *cmd, const char *key) {
+  if (g_config.enable_incremental_persist != 1) return;
+  if (!Icr_log || Icr_log->file_fd < 0 || !cmd || !key) return;
+
+  size_t clen = strlen(cmd), klen = strlen(key);
+  size_t cap = clen + klen + 64;
+  char *buf = (char *)malloc(cap);
+  if (!buf) return;
+  int n = snprintf(buf, cap, "*2\r\n$%zu\r\n%s\r\n$%zu\r\n%s\r\n", clen, cmd,
+                   klen, key);
+  if (n <= 0 || (size_t)n >= cap) {
+    free(buf);
+    return;
+  }
+  if (uringAsyncWrite(Icr_log->file_fd, buf, (size_t)n, 0, writeCallback, buf) <
+      0)
+    free(buf);
+}
+
+/*
+ * 唤醒等待者（事件循环末尾调用，避免在 push 路径里递归）。
+ * 按阻塞先后（FIFO）遍历，每个连接的 key 按参数顺序检查。
+ */
+static void service_blocked(void) {
+  if (!global_list) return;
+
+  conn_t *c = g_blocked_head;
+  while (c) {
+    conn_t *next = c->block_next;
+    if (c->state != CONN_BLOCKED) {
+      c = next;
+      continue;
+    }
+    for (int i = 0; i < c->block_key_cnt; i++) {
+      const char *key = c->block_keys[i];
+      uint64_t llen = 0;
+      if (list_len(global_list, key, &llen) != 0 || llen == 0) continue;
+
+      size_t vlen = 0;
+      char *val = list_pop(global_list, key, c->block_is_left, &vlen);
+      if (!val) continue;
+
+      int fd = c->fd;
+      int klen = (int)strlen(key);
+      int base = conn_tail_off(c);
+      int need = 32 + klen + (int)vlen;
+      if (base + need > BUFFER_LENGTH || c->send_queue_cnt >= MAX_SEND_QUEUE) {
+        /* 元素过大 / 队列满：放回元素并返回错误，避免缓冲区越界 */
+        list_push(global_list, key, val, vlen, c->block_is_left, NULL);
+        free(val);
+        static const char err[] = "-ERR element too large for response buffer\r\n";
+        int elen = (int)sizeof(err) - 1;
+        if (base + elen <= BUFFER_LENGTH && conn_queue_push(c, base, elen) == 0) {
+          memcpy(c->wbuffer + base, err, elen);
+          conn_unblock(c);
+        } else {
+          conn_block_detach(c);
+          close_conn(fd);
+        }
+        break;
+      }
+
+      int n = snprintf(c->wbuffer + base, BUFFER_LENGTH - base,
+                       "*2\r\n$%d\r\n%s\r\n$%zu\r\n", klen, key, vlen);
+      memcpy(c->wbuffer + base + n, val, vlen);
+      n += (int)vlen;
+      memcpy(c->wbuffer + base + n, "\r\n", 2);
+      n += 2;
+      if (conn_queue_push(c, base, n) != 0) {
+        /* 理论上不可达（上面已检查），回退：放回元素并断开 */
+        list_push(global_list, key, val, vlen, c->block_is_left, NULL);
+        free(val);
+        conn_block_detach(c);
+        close_conn(fd);
+        break;
+      }
+
+      /* BLPOP/BRPOP 写入 AOF 时改写为等价的 LPOP/RPOP（Redis 行为） */
+      aof_write_rewritten(c->block_is_left ? "lpop" : "rpop", key);
+      free(val);
+
+      conn_unblock(c);
+      break; /* 一个连接一次只服务一个元素 */
+    }
+    c = next;
+  }
+}
+
+/* ============================ 连接关闭 ============================ */
+
+/* 关闭连接：清理阻塞状态、slave 状态、释放 buffer、关闭 fd、从 epoll 移除 */
+static void close_conn(int fd) {
+  if (fd < 0 || fd >= CONNECTION_SIZE) return;
+  conn_t *conn = &conn_list[fd];
+  if (conn->fd != fd) return; /* 已关闭 */
+
+  conn_block_detach(conn);
+
+  if (conn->is_slave) {
+    fprintf(stderr, "[Reactor] Slave fd=%d disconnected\n", fd);
+    extern void forwarder_send_remove_slave(int fd);
+    forwarder_send_remove_slave(fd);
+    extern void slave_unregister(int fd);
+    slave_unregister(fd);
+  }
+  free(conn->rbuffer);
+  conn->rbuffer = NULL;
+  close(fd);
+  epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
+  conn->fd = -1;
+  conn->state = CONN_IDLE;
+}
+
+/* ============================ epoll 封装 ============================ */
+
 int set_event(int fd, int event, int flag) {
   struct epoll_event ev;
-  ev.events = event | EPOLLET;  // 边缘触发
+  ev.events = event | EPOLLET; // 边缘触发
   ev.data.fd = fd;
 
   if (flag) { // non-zero add
@@ -48,7 +354,7 @@ int set_event(int fd, int event, int flag) {
 }
 
 int event_register(int fd, int event) {
-  if (fd < 0)
+  if (fd < 0 || fd >= CONNECTION_SIZE)
     return -1;
 
   conn_list[fd].fd = fd;
@@ -74,6 +380,14 @@ int accept_cb(int fd) {
       break;
     }
 
+    /* fd 超出连接表容量：直接拒绝，防止 conn_list 越界 */
+    if (clientfd >= CONNECTION_SIZE) {
+      fprintf(stderr, "[Reactor] fd=%d exceeds CONNECTION_SIZE, rejected\n",
+              clientfd);
+      close(clientfd);
+      continue;
+    }
+
     int opt = 1;
     setsockopt(clientfd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
 
@@ -91,71 +405,175 @@ int accept_cb(int fd) {
   return 0;
 }
 
-/* 关闭连接：清理 slave 状态、释放 buffer、关闭 fd、从 epoll 移除 */
-static void close_conn(int fd) {
-  conn_t *conn = &conn_list[fd];
-  if (conn->is_slave) {
-    fprintf(stderr, "[Reactor] Slave fd=%d disconnected\n", fd);
-    extern void forwarder_send_remove_slave(int fd);
-    forwarder_send_remove_slave(fd);
-    extern void slave_unregister(int fd);
-    slave_unregister(fd);
-  }
-  free(conn->rbuffer);
-  conn->rbuffer = NULL;
-  close(fd);
-  epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
+/* ============================ 接收与解析 ============================ */
+
+/* 懒分配接收缓冲区 */
+static int ensure_rbuffer(conn_t *conn) {
+  if (conn->rbuffer != NULL) return 0;
+  conn->rbuffer = malloc(RBUF_INIT_CAP);
+  if (conn->rbuffer == NULL) return -1;
+  conn->rbuf_cap = RBUF_INIT_CAP;
+  conn->rpos = 0;
+  conn->rlength = 0;
+  return 0;
 }
 
-int recv_cb(int fd) {
-  conn_t *conn = &conn_list[fd];
-  int ret;
-
-  /* 懒分配：首次 recv 时分配 4KB */
-  if (conn->rbuffer == NULL) {
-    conn->rbuffer = malloc(RBUF_INIT_CAP);
-    if (conn->rbuffer == NULL) {
-      close(fd);
-      epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
-      return 0;
-    }
-    conn->rbuf_cap = RBUF_INIT_CAP;
+/* compact + 扩容：保证后续 recv 至少有可写空间 */
+static void conn_make_room(conn_t *conn) {
+  /* compact：读指针过半时把未消费数据移到开头 */
+  if (conn->rpos > 0 && conn->rpos > conn->rbuf_cap / 2) {
+    int remain = conn->rlength - conn->rpos;
+    if (remain > 0)
+      memmove(conn->rbuffer, conn->rbuffer + conn->rpos, remain);
+    conn->rlength = remain;
     conn->rpos = 0;
-    conn->rlength = 0;
   }
-      /* compact：读指针过半时把未消费数据移到开头 */
-    if (conn->rpos > 0 && conn->rpos > conn->rbuf_cap / 2) {
-      int remain = conn->rlength - conn->rpos;
-      if (remain > 0)
-        memmove(conn->rbuffer, conn->rbuffer + conn->rpos, remain);
-      conn->rlength = remain;
-      conn->rpos = 0;
-    }
 
-    /* 扩容：剩余空间不足时翻倍 */
-    int avail = conn->rbuf_cap - conn->rlength;
-    if (avail < 1024) {
-      int new_cap = conn->rbuf_cap * 2;
-      if (new_cap > RBUF_MAX_CAP) new_cap = RBUF_MAX_CAP;
-      if (new_cap > conn->rbuf_cap) {
-        char *new_buf = realloc(conn->rbuffer, new_cap);
-        if (new_buf == NULL) {
-          close(fd);
-          epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
-          return 0;
-        }
+  /* 扩容：剩余空间不足时翻倍 */
+  int avail = conn->rbuf_cap - conn->rlength;
+  if (avail < 1024) {
+    int new_cap = conn->rbuf_cap * 2;
+    if (new_cap > RBUF_MAX_CAP) new_cap = RBUF_MAX_CAP;
+    if (new_cap > conn->rbuf_cap) {
+      char *new_buf = realloc(conn->rbuffer, new_cap);
+      if (new_buf != NULL) {
         conn->rbuffer = new_buf;
         conn->rbuf_cap = new_cap;
       }
     }
+  }
+}
 
+/*
+ * 处理连接接收缓冲区里已到达的完整命令。
+ * 返回 0 正常；-1 连接已关闭。
+ * 遇到阻塞命令（no_reply）时立即停止解析，剩余数据留到解除阻塞后再处理。
+ */
+static int process_buffered(int fd) {
+  conn_t *conn = &conn_list[fd];
+  if (conn->fd != fd) return -1;
+
+  while (conn->state != CONN_BLOCKED && conn->rpos < conn->rlength) {
+    char *cmd = NULL;
+    char *params[PARSE_MAX_PARAMS] = {0};
+    int paramCnt = 0;
+    StoreType type;
+
+    int consumed = parseRespKvOnePass(conn->rbuffer + conn->rpos,
+                                      conn->rlength - conn->rpos, &cmd,
+                                      &params[0], &paramCnt, &type);
+    if (consumed == 0) /* 数据不完整，等待更多数据 */
+      break;
+    if (consumed == -1) { /* 协议格式错误：回错误并丢弃当前缓冲区内容 */
+      conn_reply_static(conn, "-ERR protocol error\r\n");
+      tokenPoolFreeAll(cmd, params, paramCnt);
+      conn->rpos = conn->rlength;
+      break;
+    }
+    /* consumed < -1: 命令不存在或参数超限，consumed 的绝对值为已消耗字节数 */
+    if (consumed < -1) {
+      consumed = -consumed;
+    }
+
+    /* 参数个数超过 tokens 上限：解析器已完整消费，这里回错误即可 */
+    if (cmd == NULL) {
+      if (conn_reply_static(conn, "-ERR too many arguments\r\n") != 0)
+        break;
+      conn->rpos += consumed;
+      continue;
+    }
+
+    /* 构造原始 RESP 消息 */
+    char *msg = conn->rbuffer + conn->rpos;
+    int msg_len = consumed;
+
+    char *tokens[20] = {0};
+    tokens[0] = cmd;
+    for (int i = 0; i < paramCnt; i++)
+      tokens[i + 1] = params[i];
+
+    int curr_off = conn_tail_off(conn);
+    int cap = BUFFER_LENGTH - curr_off;
+    if (cap < RESP_MIN_RESERVE || conn->send_queue_cnt >= MAX_SEND_QUEUE) {
+      /* 发送队列/缓冲区快满：先 flush，剩余输入稍后继续处理 */
+      tokenPoolFreeAll(cmd, params, paramCnt);
+      break;
+    }
+
+    kvs_result_t kvs_ret;
+    if (is_slave_fd(fd) && g_config.enable_slave == 1) {
+      char tmp_response[1024];
+      kvs_ret = kvs_filter_protocol(fd, tokens, msg, paramCnt + 1,
+                                    tmp_response, sizeof(tmp_response));
+      if (kvs_ret.len > 0 && kvs_ret.len < cap && curr_off >= 0 &&
+          curr_off < BUFFER_LENGTH)
+        memcpy(conn->wbuffer + curr_off, tmp_response, (size_t)kvs_ret.len);
+    } else {
+      kvs_ret = kvs_filter_protocol(fd, tokens, msg, paramCnt + 1,
+                                    conn->wbuffer + curr_off, cap);
+    }
+    int curr_len = kvs_ret.len;
+
+    if (kvs_ret.list_pushed) g_ready_pending = 1;
+
+    if (kvs_ret.need_aof && g_config.enable_incremental_persist == 1) {
+      char *async_buf = (char *)malloc(msg_len + 1);
+      if (async_buf) {
+        memcpy(async_buf, msg, msg_len);
+        async_buf[msg_len] = '\0';
+        if (uringAsyncWrite(Icr_log->file_fd, async_buf, msg_len, 0,
+                            writeCallback, async_buf) < 0)
+          free(async_buf);
+      }
+    } else if (kvs_ret.aof_cmd && kvs_ret.aof_key) {
+      /* 阻塞命令的弹出效果：改写为等价的 LPOP/RPOP 写日志 */
+      aof_write_rewritten(kvs_ret.aof_cmd, kvs_ret.aof_key);
+    }
+
+    if (kvs_ret.client_type == CLIENT_TYPE_SLAVE) {
+      conn_list[fd].is_slave = 1;
+    }
+
+    tokenPoolFreeAll(cmd, params, paramCnt);
+
+    conn->rpos += consumed;
+
+    if (kvs_ret.no_reply) /* 已挂起为阻塞态：本轮不再产生响应 */
+      break;
+
+    if (conn_queue_push(conn, curr_off, curr_len) != 0)
+      break;
+  }
+
+  conn_update_events(fd);
+  return 0;
+}
+
+int recv_cb(int fd) {
+  conn_t *conn = &conn_list[fd];
+  if (conn->fd != fd) return -1;
+
+  if (ensure_rbuffer(conn) != 0) {
+    close_conn(fd);
+    return 0;
+  }
+
+  int ret = 0;
   /* ET模式：循环读取直到 EAGAIN */
   while (1) {
-    ret = recv(fd, conn->rbuffer + conn->rlength,
-               conn->rbuf_cap - conn->rlength, 0);
+    conn_make_room(conn);
+    int space = conn->rbuf_cap - conn->rlength;
+    if (space <= 0) { /* 用户态缓冲区已满：socket 里可能还有数据 */
+      conn->need_read = 1;
+      break;
+    }
+
+    ret = recv(fd, conn->rbuffer + conn->rlength, space, 0);
     if (ret < 0) {
-      if (errno == EAGAIN || errno == EWOULDBLOCK)
-        break;  /* 数据读完，退出循环 */
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        conn->need_read = 0; /* socket 已读空 */
+        break;
+      }
       /* 其他错误，关闭连接 */
       close_conn(fd);
       return 0;
@@ -167,151 +585,107 @@ int recv_cb(int fd) {
     }
     conn->rlength += ret;
 
-    /* 每次recv后立即处理数据 */
-    while (1) {
-      if (conn->rpos >= conn->rlength)
-        break;
+    /*
+     * 阻塞期间只收不解析：
+     *  - 未解析的数据留在缓冲区，解除阻塞后由 process_buffered 继续处理；
+     *  - 依然会读到 EOF，从而及时清理断开的等待者。
+     */
+    if (conn->state == CONN_BLOCKED) continue;
 
-      char *cmd = NULL;
-      char *params[10] = {0};
-      int paramCnt = 0;
-      StoreType type;
-
-      int consumed = parseRespKvOnePass(conn->rbuffer + conn->rpos,
-                                        conn->rlength - conn->rpos,
-                                        &cmd, &params[0], &paramCnt, &type);
-      if (consumed == 0)  /* 数据不完整，等待更多数据 */
-        break;
-      if (consumed == -1) { /* 协议格式错误，丢弃 */
-        tokenPoolFreeAll(cmd, params, paramCnt);
-        break;
-      }
-      /* consumed < -1: 命令不存在，consumed 的绝对值为已消耗字节数 */
-      if (consumed < -1) {
-        consumed = -consumed;
-      }
-
-      /* 构造原始 RESP 消息 */
-      char *msg = conn->rbuffer + conn->rpos;
-      int msg_len = consumed;
-
-      char *tokens[20] = {0};
-      tokens[0] = cmd;
-      for (int i = 0; i < paramCnt; i++)
-        tokens[i + 1] = params[i];
-
-      uint32_t curr_off = 0;
-      if (conn->send_queue_cnt > 0) {
-        int last_idx = conn->send_queue_tail - 1;
-        if (last_idx < 0)
-          last_idx = MAX_SEND_QUEUE - 1;
-        curr_off =
-            conn->send_off_queue[last_idx] + conn->send_len_queue[last_idx];
-      }
-      if (curr_off + 512 > BUFFER_LENGTH ||
-          conn->send_queue_cnt >= MAX_SEND_QUEUE) {
-        tokenPoolFreeAll(cmd, params, paramCnt);
-        break;
-      }
-
-      kvs_result_t kvs_ret;
-      if (is_slave_fd(fd) && g_config.enable_slave == 1) {
-        char tmp_response[1024];
-        kvs_ret =
-            kvs_filter_protocol(fd, tokens, msg, paramCnt + 1, tmp_response);
-      } else {
-        kvs_ret = kvs_filter_protocol(fd, tokens, msg, paramCnt + 1,
-                                      conn->wbuffer + curr_off);
-      }
-      int curr_len = kvs_ret.len;
-
-      if (kvs_ret.need_aof && g_config.enable_incremental_persist == 1) {
-        char *async_buf = (char *)malloc(msg_len + 1);
-        if (async_buf) {
-          memcpy(async_buf, msg, msg_len);
-          async_buf[msg_len] = '\0';
-          uringAsyncWrite(Icr_log->file_fd, async_buf, msg_len, 0,
-                          writeCallback, async_buf);
-        }
-      }
-
-      if (kvs_ret.client_type == CLIENT_TYPE_SLAVE) {
-        conn_list[fd].is_slave = 1;
-      }
-
-      tokenPoolFreeAll(cmd, params, paramCnt);
-
-      if (conn->send_queue_cnt >= MAX_SEND_QUEUE) {
-        close(fd);
-        epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
-        return 0;
-      }
-      conn->send_off_queue[conn->send_queue_tail] = curr_off;
-      conn->send_len_queue[conn->send_queue_tail] = curr_len;
-      conn->send_queue_tail = (conn->send_queue_tail + 1) % MAX_SEND_QUEUE;
-      conn->send_queue_cnt++;
-
-      conn->rpos += consumed;
+    if (process_buffered(fd) != 0) return 0;
+    if (conn->state == CONN_BLOCKED) { /* 挂起：socket 可能还有数据 */
+      conn->need_read = 1;
+      break;
     }
   }
 
-  if (conn->send_queue_cnt > 0)
-    set_event(fd, EPOLLOUT, 0);
+  conn_update_events(fd);
   return ret;
 }
 
 int send_cb(int fd) {
   conn_t *conn = &conn_list[fd];
+  if (conn->fd != fd) return -1;
 
-  if (conn->send_queue_cnt == 0)
-    return 0;
+  if (conn->send_queue_cnt > 0) {
+    /* ET模式：循环 writev 直到 EAGAIN，一次事件通知内发完所有数据 */
+    while (conn->send_queue_cnt > 0) {
+      struct iovec iov[MAX_SEND_QUEUE];
+      int cnt = conn->send_queue_cnt;
+      for (int i = 0; i < cnt; i++) {
+        int idx = (conn->send_queue_head + i) % MAX_SEND_QUEUE;
+        iov[i].iov_base = conn->wbuffer + conn->send_off_queue[idx];
+        iov[i].iov_len = conn->send_len_queue[idx];
+      }
 
-  /* ET模式：循环 writev 直到 EAGAIN，一次事件通知内发完所有数据 */
-  while (conn->send_queue_cnt > 0) {
-    struct iovec iov[MAX_SEND_QUEUE];
-    int cnt = conn->send_queue_cnt;
-    for (int i = 0; i < cnt; i++) {
-      int idx = (conn->send_queue_head + i) % MAX_SEND_QUEUE;
-      iov[i].iov_base = conn->wbuffer + conn->send_off_queue[idx];
-      iov[i].iov_len = conn->send_len_queue[idx];
-    }
+      ssize_t sent = writev(fd, iov, cnt);
+      if (sent <= 0) {
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+          break; /* 缓冲区满，等下次 EPOLLOUT */
+        close_conn(fd);
+        return (int)sent;
+      }
 
-    ssize_t sent = writev(fd, iov, cnt);
-    if (sent <= 0) {
-      if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-        break; /* 缓冲区满，等下次 EPOLLOUT */
-      close(fd);
-      epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
-      return sent;
-    }
-
-    /* 推进队列：跳过已完整发出的条目 */
-    while (sent > 0 && conn->send_queue_cnt > 0) {
-      uint32_t head_len = conn->send_len_queue[conn->send_queue_head];
-      if (sent >= head_len) {
-        sent -= head_len;
-        conn->send_queue_head =
-            (conn->send_queue_head + 1) % MAX_SEND_QUEUE;
-        conn->send_queue_cnt--;
-      } else {
-        /* 当前条目部分发出 */
-        conn->send_off_queue[conn->send_queue_head] += sent;
-        conn->send_len_queue[conn->send_queue_head] -= sent;
-        sent = 0;
+      /* 推进队列：跳过已完整发出的条目 */
+      while (sent > 0 && conn->send_queue_cnt > 0) {
+        uint32_t head_len = conn->send_len_queue[conn->send_queue_head];
+        if (sent >= (ssize_t)head_len) {
+          sent -= head_len;
+          conn->send_queue_head =
+              (conn->send_queue_head + 1) % MAX_SEND_QUEUE;
+          conn->send_queue_cnt--;
+        } else {
+          /* 当前条目部分发出 */
+          conn->send_off_queue[conn->send_queue_head] += (uint32_t)sent;
+          conn->send_len_queue[conn->send_queue_head] -= (uint32_t)sent;
+          sent = 0;
+        }
       }
     }
   }
 
   if (conn->send_queue_cnt > 0) {
-    set_event(fd, EPOLLOUT, 0);
-  } else {
-    if (!g_config.enable_slave && is_slave_fd(fd)) {
-      epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
-    } else {
-      set_event(fd, EPOLLIN, 0);
-    }
+    conn_update_events(fd);
+    return 0;
   }
 
+  /*
+   * Master 上一旦把 SYNC 的 +OK 发给 Slave，就把该 fd 从 epoll 摘除：
+   * 后续写命令由 eBPF forwarder 直接写 socket，Reactor 不再处理它。
+   * （保持原有行为，避免把 Slave 的回包当成新命令解析）
+   */
+  if (!g_config.enable_slave && is_slave_fd(fd)) {
+    epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
+    return 0;
+  }
+
+  if (conn->state == CONN_BLOCKED) {
+    conn_update_events(fd);
+    return 0;
+  }
+
+  /*
+   * 队列已清空。若之前因为发送队列满而暂停解析（ET 模式下不会再有
+   * EPOLLIN 边沿），这里继续处理已到达的数据，然后再尝试读取 socket。
+   */
+  for (int guard = 0; guard < 4; guard++) {
+    if (conn->send_queue_cnt > 0) break;
+    if (conn->rpos >= conn->rlength) break;
+    if (process_buffered(fd) != 0) return 0;
+    if (conn->state == CONN_BLOCKED) break;
+  }
+  if (conn->send_queue_cnt > 0 || conn->state == CONN_BLOCKED) {
+    conn_update_events(fd);
+    return 0;
+  }
+
+  /* 只有确实还留有未读数据时才再进一次 recv（避免每个请求多一次 EAGAIN 系统调用） */
+  if (conn->need_read) {
+    conn->need_read = 0;
+    return recv_cb(fd);
+  }
+
+  conn_update_events(fd);
   return 0;
 }
 
@@ -378,29 +752,43 @@ int react_entrence(unsigned short port, kvs_handler hd) {
   while (1) { // mainloop
 
     struct epoll_event events[32] = {0};
-    int nready = epoll_wait(epfd, events, 32, -1);
+    /* 有阻塞等待者时按最近 deadline 唤醒，兜底 1000ms；否则永久等待 */
+    int timeout = blocked_wait_timeout();
+    int nready = epoll_wait(epfd, events, 32, timeout);
 
     int i = 0;
     for (i = 0; i < nready; i++) {
 
       int connfd = events[i].data.fd;
+      if (connfd < 0 || connfd >= CONNECTION_SIZE) continue;
 
-#if 0
-			if (events[i].events & EPOLLIN) {
-				conn_list[connfd].r_action.recv_callback(connfd);
-			} else if (events[i].events & EPOLLOUT) {
-				conn_list[connfd].send_callback(connfd);
-			}
+      conn_t *conn = &conn_list[connfd];
+      if (conn->fd != connfd) continue; /* 同一轮内已关闭/复用 */
 
-#else
       if (events[i].events & EPOLLIN) {
-        conn_list[connfd].r_action.recv_callback(connfd);
+        conn->r_action.recv_callback(connfd);
+        if (conn_list[connfd].fd != connfd) continue;
       }
 
       if (events[i].events & EPOLLOUT) {
         conn_list[connfd].send_callback(connfd);
+        if (conn_list[connfd].fd != connfd) continue;
       }
-#endif
+
+      /* 对端关闭/错误：先处理完可读数据，再清理（阻塞等待者尤其重要） */
+      if ((events[i].events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR)) &&
+          connfd != g_listen_fd) {
+        close_conn(connfd);
+      }
+    }
+
+    /* 超时：给所有到期等待者回 *-1 */
+    blocked_expire();
+
+    /* push 唤醒：本轮结束时统一处理，避免在 push 路径内递归 */
+    if (g_ready_pending) {
+      g_ready_pending = 0;
+      service_blocked();
     }
 
     /* 每轮 epoll_wait 结束后处理一次 io_uring CQE，避免重复调用 */

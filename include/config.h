@@ -23,6 +23,7 @@ typedef struct {
   int enable_array;
   int enable_hash;
   int enable_skiplist;
+  int enable_list; // List（FEAT-001）
 
   // 主从模式
   int enable_slave;

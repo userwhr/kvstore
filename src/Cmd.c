@@ -7,11 +7,17 @@ const char *command[] = {"set",   "get",     "del",   "mod",   "exist",
                          "rset",  "rget",    "rdel",  "rmod",  "rexist",
                          "hset",  "hget",    "hdel",  "hmod",  "hexist",
                          "skset", "skget",   "skdel", "skmod", "skexist",
-                         "save",  "COMMAND", "SYNC", "echo", "flushall", "dbcount", "ping", "config"};
+                         "save",  "COMMAND", "SYNC",  "echo",  "flushall",
+                         "dbcount", "ping",  "config",
+                         // list（FEAT-001，顺序必须与 include/kvstore.h 枚举一致）
+                         "lpush", "rpush",   "lpop",  "rpop",  "blpop",
+                         "brpop", "llen",    "lrange"};
 int COMMAND_COUNT = (sizeof(command) / sizeof(command[0]));
 
 /* ===== 命令哈希表：O(1) 查找 ===== */
-#define CMD_HASH_SIZE 64  /* 2 的幂，大于 COMMAND_COUNT 的两倍 */
+/* 2 的幂，必须大于 COMMAND_COUNT 的两倍：36 条命令 → 36*2=72 > 64，
+ * 若仍为 64 则开放寻址装不下会死循环，故扩容到 128（FEAT-001 §6.1） */
+#define CMD_HASH_SIZE 128
 
 typedef struct {
   const char *name;

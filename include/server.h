@@ -8,6 +8,15 @@
 #define RBUF_INIT_CAP 4096 * 2
 #define RBUF_MAX_CAP (256 * 1024)
 
+/* 单条 BLPOP/BRPOP 最多等待的 key 个数（受 tokens[20] 限制） */
+#define MAX_BLOCK_KEYS KVS_LIST_MAX_TOKENS
+
+/* 连接状态（FEAT-001 §5.2） */
+typedef enum {
+  CONN_IDLE = 0,   /* 正常收发 */
+  CONN_BLOCKED = 1 /* BLPOP/BRPOP 挂起中 */
+} conn_state_t;
+
 typedef int (*RCALLBACK)(int fd);
 
 // 连接结构体：动态接收缓冲区 + 零拷贝发送队列
@@ -28,6 +37,16 @@ typedef struct conn {
   int send_queue_head;
   int send_queue_tail;
   int send_queue_cnt;
+
+  // ---------------- 阻塞状态（BLPOP/BRPOP，FEAT-001 §5.2） ----------------
+  conn_state_t state;              // 连接状态
+  int block_is_left;               // 1=BLPOP，0=BRPOP
+  int block_key_cnt;               // 等待的 key 数量
+  char *block_keys[MAX_BLOCK_KEYS]; // 拷贝的 key（strdup/free）
+  int64_t block_deadline_ms;       // 绝对超时时刻（monotonic ms），0=永久
+  int need_read;                   // 1=socket 可能还有未读数据，flush 后需继续读
+  struct conn *block_next;         // 全局等待链表（FIFO：头插尾取）
+  struct conn *block_prev;         // 双向便于 O(1) 摘除（断开/超时）
 
   union {
     RCALLBACK recv_callback;

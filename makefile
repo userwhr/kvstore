@@ -2,7 +2,7 @@ CC = gcc
 CLANG = clang
 TARGET = kvstore
 LINK =$(BUILD)array.o $(BUILD)reactor.o $(BUILD)rbtree.o \
-	$(BUILD)hash.o $(BUILD)skiplist.o \
+	$(BUILD)hash.o $(BUILD)skiplist.o $(BUILD)list.o \
 	$(BUILD)kvstore.o $(BUILD)kvs_persist.o $(BUILD)Cmd.o\
 	$(BUILD)kvs_mempool.o $(BUILD)resp.o $(BUILD)io_uringTodesk.o \
 	$(BUILD)traversal.o $(BUILD)config.o $(BUILD)rdma_replication.o \
@@ -51,6 +51,7 @@ compile:
 	gcc -O2 -DUSE_JEMALLOC -c $(SRC)rbtree.c -o $(BUILD)rbtree.o -I $(Include_path) && \
 	gcc -O2 -DUSE_JEMALLOC -c $(SRC)hash.c -o $(BUILD)hash.o -I $(Include_path) && \
 	gcc -O2 -DUSE_JEMALLOC -c $(SRC)skiplist.c -o $(BUILD)skiplist.o -I $(Include_path) && \
+	gcc -O2 -DUSE_JEMALLOC -c $(SRC)list.c -o $(BUILD)list.o -I $(Include_path) && \
 	gcc -O2 -DUSE_JEMALLOC -c $(SRC)kvstore.c -o $(BUILD)kvstore.o -I $(Include_path) && \
 	gcc -O2 -DUSE_JEMALLOC -c $(SRC)kvs_persist.c -o $(BUILD)kvs_persist.o -I $(Include_path) && \
 	gcc -O2 -DUSE_JEMALLOC -c $(SRC)kvs_mempool.c -o $(BUILD)kvs_mempool.o -I $(Include_path) && \
@@ -71,6 +72,7 @@ compile_debug:
 	gcc -O2 -g -DUSE_JEMALLOC -c $(SRC)rbtree.c -o $(BUILD)rbtree.o -I $(Include_path) && \
 	gcc -O2 -g -DUSE_JEMALLOC -c $(SRC)hash.c -o $(BUILD)hash.o -I $(Include_path) && \
 	gcc -O2 -g -DUSE_JEMALLOC -c $(SRC)skiplist.c -o $(BUILD)skiplist.o -I $(Include_path) && \
+	gcc -O2 -g -DUSE_JEMALLOC -c $(SRC)list.c -o $(BUILD)list.o -I $(Include_path) && \
 	gcc -O2 -g -DUSE_JEMALLOC -c $(SRC)kvstore.c -o $(BUILD)kvstore.o -I $(Include_path) && \
 	gcc -O2 -g -DUSE_JEMALLOC -c $(SRC)kvs_persist.c -o $(BUILD)kvs_persist.o -I $(Include_path) && \
 	gcc -O2 -g -DUSE_JEMALLOC -c $(SRC)kvs_mempool.c -o $(BUILD)kvs_mempool.o -I $(Include_path) && \
@@ -97,6 +99,7 @@ compile_nojemalloc:
 	gcc -O2 -c $(SRC)rbtree.c -o $(BUILD)rbtree.o -I $(Include_path) && \
 	gcc -O2 -c $(SRC)hash.c -o $(BUILD)hash.o -I $(Include_path) && \
 	gcc -O2 -c $(SRC)skiplist.c -o $(BUILD)skiplist.o -I $(Include_path) && \
+	gcc -O2 -c $(SRC)list.c -o $(BUILD)list.o -I $(Include_path) && \
 	gcc -O2 -c $(SRC)kvstore.c -o $(BUILD)kvstore.o -I $(Include_path) && \
 	gcc -O2 -c $(SRC)kvs_persist.c -o $(BUILD)kvs_persist.o -I $(Include_path) && \
 	gcc -O2 -c $(SRC)kvs_mempool.c -o $(BUILD)kvs_mempool.o -I $(Include_path) && \
