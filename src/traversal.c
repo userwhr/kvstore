@@ -484,10 +484,7 @@ int dump_all_to_disk(void) {
     return -1;
   }
 
-  /*
-   * RDB 是一次性大写入，而且 SYNC 路径的 sync 线程会立刻去读这个文件，
-   * 所以这里立即提交，保持和原先一致的语义（不等完成，但请求已进内核）。
-   */
+  /* 一次性大写入，立即提交；SYNC 的 sync 线程随后会读这个文件 */
   uringFlush();
 
   printf("[RDB] Submitted %zu bytes to io_uring\n", buf.len);

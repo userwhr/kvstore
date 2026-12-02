@@ -791,15 +791,7 @@ int react_entrence(unsigned short port, kvs_handler hd) {
       service_blocked();
     }
 
-    /*
-     * 本轮产生的异步写（AOF、阻塞弹出的 LPOP）都只写进了 SQ ring，
-     * 在这里统一提交：一轮 epoll_wait 只花一次 io_uring_enter。
-     * 然后再回收完成事件。
-     *
-     * 注意：这里不能再按 enable_incremental_persist 做条件——RDB 也走
-     * io_uring，AOF 关闭时同样需要 flush + 回收，否则 RDB 的完成回调
-     * 永远不会执行（ctx/buf 泄漏、g_rdb_write_done 不置位）。
-     */
+    /* 统一提交本轮的异步写，再回收完成事件（RDB 也走 io_uring） */
     uringFlush();
     uringProcessCqes();
   }

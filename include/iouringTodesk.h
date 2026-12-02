@@ -33,11 +33,7 @@ static int gInited = 0;       // 小驼峰
 int uringAsyncWrite(int fd, void *buf, size_t len, off_t offset, asyncIoCb_t cb,
                     void *userData);
 int uringInit(void);
-/*
- * 把本轮攒在 SQ ring 里的请求一次性提交给内核（一次 io_uring_enter）。
- * 事件循环每轮末尾调用一次；uringAsyncWrite 不再自己 submit。
- * 没有待提交请求时直接返回 0，不产生 syscall。
- */
+/* 每轮事件循环末尾调用一次：批量提交 SQ ring 里的请求 */
 int uringFlush(void);
 void writeCallback(int res, void *data);
 void uringProcessCqes(void);
