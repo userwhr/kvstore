@@ -274,15 +274,6 @@ void perf_event_handler(void *ctx, int cpu, void *data, __u32 data_size) {
   // 3. 追加到全局流式缓冲区
   memcpy(resp_buf + resp_buf_len, p_data, actual_len);
   resp_buf_len += actual_len;
-  // if (g_forward_count >= 76325) {
-  //   print_hex("【BPF 收到原始数据】", data, actual_len);
-  //   printf("当前缓冲区长度 resp_buf_len = %d\n", resp_buf_len);
-  // }
-  // if (resp_buf_len > 45 || resp_buf[4] == '*') {
-  //   printf("从resp_buf_len->%d,resp_buf->%s,data->%s\n", resp_buf_len, resp_buf,
-  //          data);
-  //   exit(1);
-  // }
 
   // ===================== 核心：循环解析，处理半包/粘包 =====================
   while (resp_buf_len > 0) {
@@ -385,11 +376,6 @@ void perf_event_handler(void *ctx, int cpu, void *data, __u32 data_size) {
       memmove(resp_buf, resp_buf + cmd_len, resp_buf_len);
     }
     resp_buf_len -= cmd_len;
-    // if (g_forward_count >= 76325) {
-    //   printf("cmd_len->%d\n", cmd_len);
-    //   printf("解析完了第%d个指令,解析后的resp_buf->%s,resp_buf为->%d\n",
-    //          g_forward_count, resp_buf, resp_buf_len);
-    // }
   }
 }
 
@@ -432,7 +418,6 @@ int ebpf_load_xdp(const char *ifname) {
     return -1;
   }
   g_ifindex = ifindex;
-  // printf("[Forwarder] Interface: %s (ifindex=%d)\n", ifname, ifindex);
 
   /* 设置 libbpf 日志级别（只显示错误） */
   libbpf_set_print(libbpf_print_cb);
@@ -447,7 +432,6 @@ int ebpf_load_xdp(const char *ifname) {
   for (int i = 0; i < 2; i++) {
     obj = bpf_object__open_file(bpf_obj_paths[i], NULL);
     if (!libbpf_get_error(obj)) {
-      // printf("[Forwarder] Loaded BPF object: %s\n", bpf_obj_paths[i]);
       break;
     }
     obj = NULL;
@@ -472,7 +456,6 @@ int ebpf_load_xdp(const char *ifname) {
     bpf_object__close(obj);
     return -1;
   }
-  // printf("[Forwarder] BPF program loaded\n");
 
   /* 找到 XDP 程序 */
   prog = bpf_object__find_program_by_name(obj, "ebpf_inc_sync_func");
@@ -499,7 +482,6 @@ int ebpf_load_xdp(const char *ifname) {
     bpf_object__close(obj);
     return -1;
   }
-  // printf("[Forwarder] Perf buffer created\n");
 
   /* 将端口配置写入 config_map */
   struct bpf_map *config_map = bpf_object__find_map_by_name(obj, "config_map");
@@ -510,7 +492,6 @@ int ebpf_load_xdp(const char *ifname) {
     if (bpf_map_update_elem(config_fd, &key, &port, BPF_ANY) != 0) {
       fprintf(stderr, "[Forwarder] Warning: Failed to set port in config_map\n");
     } else {
-      // printf("[Forwarder] XDP configured to monitor port %d\n", port);
     }
   }
 
@@ -525,7 +506,6 @@ int ebpf_load_xdp(const char *ifname) {
     bpf_object__close(obj);
     return -1;
   }
-  // printf("[Forwarder] XDP attached to %s\n", ifname);
 
   g_obj = obj;
   return 0;
@@ -537,20 +517,17 @@ int ebpf_load_xdp(const char *ifname) {
 void ebpf_unload_xdp(void) {
   if (g_ifindex >= 0) {
     bpf_xdp_detach(g_ifindex, 0, NULL);
-    // printf("[Forwarder] XDP detached\n");
     g_ifindex = -1;
   }
 
   if (g_pb) {
     perf_buffer__free(g_pb);
     g_pb = NULL;
-    // printf("[Forwarder] Perf buffer freed\n");
   }
 
   if (g_obj) {
     bpf_object__close(g_obj);
     g_obj = NULL;
-    // printf("[Forwarder] BPF object closed\n");
   }
 }
 

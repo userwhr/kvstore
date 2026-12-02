@@ -117,7 +117,6 @@ static int resp_wrong_args(char *response, int resp_cap, const char *name) {
   return n > 0 ? n : 0;
 }
 
-
 // 原有kvs_init函数...
 void kvs_init(void) {
   if (g_config.enable_array) {
@@ -207,11 +206,6 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
     return result;
   }
   response[0] = '\0';
-  // printf("msg->%s", msg);
-  // printf("tokens[0]=%s\n", tokens[0]);
-  // printf("tokens[1]=%s\n", tokens[1]);
-  // printf("tokens[2]=%s\n", tokens[2]);
-  // printf("tokens[3]=%s\n", tokens[3]);
   int length = 0;
 
   // 参数校验
@@ -263,7 +257,6 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
   // ==========================================================
 
   int ret = 0;
-  // printf("cmd=%d", cmd);
   switch (cmd) {
   // 数组 SET（兼容 Redis：key 存在时覆盖）
   case KVS_CMD_SET:
