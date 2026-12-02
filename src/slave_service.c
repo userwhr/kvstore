@@ -33,9 +33,6 @@ int start_slave(void) {
   char *rdma_data = NULL;
   size_t rdma_size = 0;
 
-  // printf("[Slave] Starting as slave, connecting to master %s:%d\n",
-  //        g_config.slave_of_ip, g_config.slave_of_port);
-
   /* ========== 第1步：通过 TCP 连接 Master ========== */
   sockfd = socket(AF_INET, SOCK_STREAM, 0);
   if (sockfd < 0) {
@@ -59,8 +56,6 @@ int start_slave(void) {
     close(sockfd);
     return -1;
   }
-  // printf("[Slave] TCP connected to master %s:%d\n", g_config.slave_of_ip,
-  //        g_config.slave_of_port);
 
   /* ========== 第2步：发送 RESP 格式的 SYNC 命令 ========== */
   const char *sync_cmd = "*1\r\n$4\r\nSYNC\r\n";
@@ -70,7 +65,6 @@ int start_slave(void) {
     close(sockfd);
     return -1;
   }
-  // printf("[Slave] SYNC command sent\n");
 
   /* ========== 第3步：接收 Master 的响应 ========== */
   char response[1024] = {0};
@@ -81,7 +75,6 @@ int start_slave(void) {
     return -1;
   }
   response[recv_ret] = '\0';
-  // printf("[Slave] Master response: %s\n", response);
 
   if (strncmp(response, "+OK", 3) != 0) {
     fprintf(stderr, "[Slave] Master returned error: %s\n", response);
@@ -90,11 +83,8 @@ int start_slave(void) {
   }
 
   /* ========== 注意：不关闭 sockfd！后续用于接收写命令 ========== */
-  // printf("[Slave] SYNC complete, keeping TCP connection alive for write forwarding\n");
 
   /* ========== 第4步：通过 RDMA 接收全量数据到内存缓冲区 ========== */
-  // printf("[Slave] Starting RDMA data receive from %s:%d\n",
-  //        g_config.slave_of_ip, g_config.slave_rdma_port);
 
   ret = rdma_slave_recv_file(g_config.slave_of_ip, g_config.slave_rdma_port,
                              &rdma_data, &rdma_size);
@@ -103,7 +93,6 @@ int start_slave(void) {
     close(sockfd);
     return -1;
   }
-  // printf("[Slave] RDMA data receive complete: %zu bytes\n", rdma_size);
 
   /* ========== 第5步：加载数据到 KV 存储 ========== */
   file_content_t fc;
@@ -114,7 +103,6 @@ int start_slave(void) {
   fc.file_size = rdma_size;
 
   snapshot_restore_from_mmap(&fc);
-  // printf("[Slave] DB loaded from RDMA data (%zu bytes)\n", rdma_size);
 
   /* ========== 第6步：保存 slave fd 到全局变量 ========== */
   /*
@@ -123,7 +111,6 @@ int start_slave(void) {
    * 则将 g_slave_fd 注册到 epoll，用 recv_cb 统一处理写命令。
    */
   g_slave_fd = sockfd;
-  // printf("[Slave] Slave fd=%d saved to g_slave_fd\n", sockfd);
 
   /* ========== 第7步：启动 Reactor 服务 ========== */
   /*
@@ -131,7 +118,6 @@ int start_slave(void) {
    * 如果为 true，将 g_slave_fd 注册到 epoll。
    * 之后 Master 发来的写命令会通过 recv_cb 处理。
    */
-  // printf("[Slave] Starting reactor on port %d\n", g_config.port);
   react_entrence(g_config.port, kvs_filter_protocol);
 
   return 0;

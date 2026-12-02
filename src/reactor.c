@@ -744,8 +744,6 @@ int react_entrence(unsigned short port, kvs_handler hd) {
     int flags = fcntl(g_slave_fd, F_GETFL, 0);
     fcntl(g_slave_fd, F_SETFL, flags | O_NONBLOCK);
 
-    // printf("[Reactor] Registering slave fd=%d to epoll for write commands\n",
-    //        g_slave_fd);
     event_register(g_slave_fd, EPOLLIN);
   }
 

@@ -124,8 +124,6 @@ static void rbtree_collect_callback(const void *key, const void *value,
 
 // 红黑树遍历（修复：初始化结构体+内存安全）
 KvInf_t *traverse_rbtree(void) {
-  // printf("[调试] rbtree遍历: enable=%d, global_rbtree=%p\n",
-  //        g_config.enable_rbtree, global_rbtree);
 
   if (!g_config.enable_rbtree || !global_rbtree)
     return NULL;

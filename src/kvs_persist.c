@@ -97,8 +97,6 @@ int fcInit(const char *filename, file_content_t *fc) {
   fc->file_size = (size_t)file_stat.st_size;
   // ============================================================
 
-  // printf("✅ fcInit：文件打开成功，fd=%d，文件大小=%zu 字节\n", fc->file_fd,
-  //        fc->file_size);
   return 0;
 }
 

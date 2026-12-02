@@ -8,7 +8,6 @@
 #include <linux/ip.h>
 #include <linux/tcp.h>
 
-
 // 手动定义TCP标志位，确保eBPF可用
 #define TH_FIN 0x01
 #define TH_SYN 0x02
@@ -102,8 +101,6 @@ int ebpf_inc_sync_func(struct xdp_md *ctx) {
   int payload_len = ip_total_len - ip_hdr_len - tcp_hdr_len;
   const char *payload = (const char *)tcp + tcp_hdr_len;
   const char *payload_end = (const char *)data_end; /* 用于 copy 循环的边界检查 */
-
-  // bpf_printk("[eBPF] port2000 payload_len=%d\n", payload_len);
 
   if (payload_len <= 0)
     return XDP_PASS;
