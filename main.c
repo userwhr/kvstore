@@ -45,10 +45,7 @@ static void signal_handler(int sig) {
       fprintf(stderr, "[Main] RDB write timeout!\n");
   }
 
-  /*
-   * 事件循环里攒下的 AOF 写入可能还没提交给内核，退出前先冲一次，
-   * 否则最后一批写命令会丢（io_uring 的提交已延迟到每轮循环末尾）。
-   */
+  /* 退出前提交未发出的 AOF */
   uringFlush();
 
   /* 通知 forwarder 退出并等待 */
