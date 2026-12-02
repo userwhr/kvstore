@@ -5,7 +5,7 @@
 ## 特性
 
 - **多数据结构支持**：数组、红黑树、哈希表、跳表、列表（List）
-- **高性能**：基于 Epoll 的 Reactor 模型 + io_uring 异步 I/O
+- **高性能**：基于 Epoll 的 Reactor 模型 + io_uring 异步 I/O（每轮事件循环批量提交，pipeline=160 时 QPS 提升约 70%）
 - **Redis 兼容**：完整 RESP 协议支持，可使用 `redis-cli` 连接
 - **持久化**：AOF（追加日志）和 RDB 快照
 - **主从复制**：RDMA 全量同步 + eBPF XDP 增量同步
@@ -515,3 +515,66 @@ kvstore/
 
 > - sendfile 速度接近网络带宽极限，性能优秀
 > - Soft-RoCE 是内核软件实现的 RDMA，相比真 RDMA 硬件（InfiniBand）性能仍有差距差距
+
+## 九、io_uring 批量提交优化
+
+> 背景：原先 `uringAsyncWrite()` 每写一条 AOF 就调用一次 `io_uring_submit()`，
+> 一条写命令对应一次 `io_uring_enter`，io_uring 的攒批能力完全没有用上。
+
+### 9.1 改动
+
+| 位置 | 改动 |
+|------|------|
+| `src/io_uringTodesk.c` | `uringAsyncWrite` / `uringAsyncFsync` 只把 SQE 写进共享环，不再提交；新增 `uringFlush()` |
+| `src/reactor.c` | 每轮 `epoll_wait` 事件处理结束后统一 `uringFlush()` + `uringProcessCqes()` |
+| `src/traversal.c` | RDB 落盘后立即 flush |
+| `main.c` | 信号处理退出前 flush，避免丢掉最后一批 AOF |
+| 提交标志 | 去掉 `IOSQE_ASYNC`：内联执行严格按 SQ 顺序，AOF 不再乱序，同时省一次 io-wq 上下文切换 |
+
+效果：20000 条 `SET`（pipeline=100）的 `io_uring_enter` 从 20000 次降到 **200 次**。
+
+### 9.2 与 Redis 的对比（AOF 开启）
+
+> 测试条件：同一台 4 vCPU 虚拟机、本机 loopback、同一个 `redis-benchmark` 客户端、单连接（c=1）
+> 三个进程同时存活、交替压测；kvstore 与 Redis 8.0 均开启 AOF
+> （Redis `appendfsync everysec`，kvstore 未做 fsync，等于对 kvstore 更有利）
+> 每档跑 2 轮取平均；共享虚拟机，数值有 ±10% 抖动
+
+| Pipeline | 优化前 QPS | 优化后 QPS | Redis 8.0 QPS | 优化前 / Redis | 优化后 / Redis |
+|---------:|-----------:|-----------:|--------------:|---------------:|---------------:|
+| 1   | 16,400  | 15,800  | 17,200  | 0.95x | 0.92x |
+| 10  | 134,400 | 150,400 | 148,800 | 0.90x | 1.01x |
+| 20  | 187,900 | 251,100 | 278,500 | 0.67x | 0.90x |
+| 40  | 262,500 | 361,300 | 440,200 | 0.60x | 0.82x |
+| 80  | 325,700 | 544,300 | 726,000 | 0.45x | 0.75x |
+| 160 | 362,600 | 634,900 | 972,200 | **0.37x** | **0.65x** |
+
+- pipeline=1 时两者基本一样（本来就没有可攒的批，一条命令一次 enter）；
+- pipeline 越深收益越大：pipeline=160 时 **+75%**，与 Redis 的差距从 0.37x 拉近到 0.65x。
+
+### 9.3 AOF 开关的影响（pipeline=160）
+
+| 引擎 | AOF 关闭 | AOF 开启 | AOF 带来的降幅 |
+|------|---------:|---------:|---------------:|
+| kvstore（优化后） | ~2,000,000 | ~635,000 | **-68%** |
+| Redis 8.0 | ~1,710,000 | ~972,000 | -43% |
+
+- 不开 AOF 时，kvstore 的请求路径比 Redis 快 **约 17%**；
+- 开 AOF 后只有 Redis 的 **约 65%**——瓶颈仍然落在 AOF 写入路径上。
+
+### 9.4 结论
+
+- 批量提交对高 pipeline 有效：pipeline=160 时从 36.3 万提升到 63.5 万 QPS（**+75%**），
+  `io_uring_enter` 次数从 20000 降到 200（两个数量级）；
+- 但仍落后 Redis：每条命令都做一次 `malloc` + `memcpy` + 一个 SQE，
+  而 Redis 是把记录追加到内存 `aof_buf`，每轮事件循环只 `write` 一次；
+- 下一步：把 AOF 攒成内存缓冲区、一轮一次 `writev`，预计可抹平剩余约 35% 的差距。
+
+> 注：第四节的历史 pipeline 数据采集于不同客户端参数/环境，本节是当前构建的重新测量，两者不可直接比较。
+
+### 9.5 已知限制
+
+- AOF 走 buffered write，**未做 fsync**：进程崩溃不会丢已提交的记录（数据在 page cache），
+  但主机掉电/内核崩溃可能丢失最多约 30 秒的脏页；
+- `uringAsyncWrite` 在环满且 flush 后仍拿不到 SQE 时返回 `-EBUSY`，
+  当前调用方会丢弃该条 AOF 记录，尚未实现重试队列。
