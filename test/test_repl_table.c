@@ -82,8 +82,71 @@ static void test_roundtrip(void) {
   close(sv[1]);
 }
 
-static void test_empty(void) {
-  CHECK(repl_backlog_init(16, 1 << 20) == 0);
+typedef struct {
+  char *data;
+  size_t len;
+  size_t cap;
+  int calls;
+} accum_t;
+
+static int accum_cb(const char *blob, size_t len, void *ctx) {
+  accum_t *a = (accum_t *)ctx;
+  if (a->len + len > a->cap) {
+    size_t ncap = a->cap ? a->cap : 4096;
+    while (ncap < a->len + len)
+      ncap *= 2;
+    char *nb = (char *)realloc(a->data, ncap);
+    if (!nb)
+      return -1;
+    a->data = nb;
+    a->cap = ncap;
+  }
+  if (len)
+    memcpy(a->data + a->len, blob, len);
+  a->len += len;
+  a->calls++;
+  return 0;
+}
+
+static void *send_multi_thread(void *arg) {
+  send_arg_t *sa = (send_arg_t *)arg;
+  sa->rc = repl_table_send_frame(sa->fd, 0, 2, 0, 3000);
+  if (sa->rc == 0)
+    sa->rc = repl_table_send_frame(sa->fd, 2, 4, 1, 3000);
+  return NULL;
+}
+
+static void test_multiframe(void) {
+  CHECK(repl_backlog_init(1024, 1 << 20) == 0);
+  CHECK(repl_append("SET a 1", 7) == 1);
+  CHECK(repl_append("SET b 2", 7) == 2);
+  CHECK(repl_append("SET c 3", 7) == 3);
+  CHECK(repl_append("SET d 4", 7) == 4);
+
+  int sv[2];
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+
+  send_arg_t sa = {sv[1], 0, 4, -1};
+  pthread_t th;
+  CHECK(pthread_create(&th, NULL, send_multi_thread, &sa) == 0);
+
+  accum_t a = {0};
+  int rc = repl_table_recv_apply(sv[0], accum_cb, &a, 3000);
+
+  pthread_join(th, NULL);
+  CHECK(sa.rc == 0);
+  CHECK(rc == 0);
+  CHECK(a.calls == 2);
+  CHECK(a.len == 28);
+  if (a.len == 28)
+    CHECK(memcmp(a.data, "SET a 1SET b 2SET c 3SET d 4", 28) == 0);
+
+  free(a.data);
+  close(sv[0]);
+  close(sv[1]);
+}
+
+static void test_empty(void) {  CHECK(repl_backlog_init(16, 1 << 20) == 0);
   CHECK(repl_append("SET a 1", 7) == 1);
 
   int sv[2];
@@ -139,6 +202,7 @@ static void test_bad_header(void) {
 
 int main(void) {
   test_roundtrip();
+  test_multiframe();
   test_empty();
   test_evicted();
   test_bad_header();
