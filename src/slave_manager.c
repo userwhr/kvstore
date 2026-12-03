@@ -160,6 +160,49 @@ void forwarder_cancel_slot(void) {
   pthread_mutex_unlock(&g_uds_mutex);
 }
 
+/* 调用方必须持有 g_uds_mutex：发 HOLD/START 并等 OK */
+static int forwarder_cmd_wait_ok_locked(const char *cmd, size_t len) {
+  char stale[32];
+  while (recv(g_uds_fd, stale, sizeof(stale), MSG_DONTWAIT) > 0) {
+  }
+
+  if (uds_send_locked(cmd, len) != 0)
+    return -1;
+
+  struct pollfd pfd = {.fd = g_uds_fd, .events = POLLIN};
+  if (poll(&pfd, 1, FORWARDER_REPLY_TIMEOUT_MS) <= 0) {
+    fprintf(stderr, "[SYNC] forwarder %.*s timeout\n", (int)len, cmd);
+    return -1;
+  }
+
+  char reply[32];
+  ssize_t n = recv(g_uds_fd, reply, sizeof(reply) - 1, MSG_DONTWAIT);
+  if (n <= 0)
+    return -1;
+  reply[n] = '\0';
+  return strncmp(reply, "OK", 2) == 0 ? 0 : -1;
+}
+
+/* 通知 forwarder 进入 HOLD：切换期的增量先缓存 */
+int forwarder_hold(void) {
+  if (g_uds_fd < 0)
+    return -1;
+  pthread_mutex_lock(&g_uds_mutex);
+  int rc = forwarder_cmd_wait_ok_locked("HOLD", 4);
+  pthread_mutex_unlock(&g_uds_mutex);
+  return rc;
+}
+
+/* 通知 forwarder 结束 HOLD：先 flush 缓存，再继续实时转发 */
+int forwarder_resume(void) {
+  if (g_uds_fd < 0)
+    return -1;
+  pthread_mutex_lock(&g_uds_mutex);
+  int rc = forwarder_cmd_wait_ok_locked("START", 5);
+  pthread_mutex_unlock(&g_uds_mutex);
+  return rc;
+}
+
 /*
  * 通过 UDS 把 Slave 连接 fd 交给 forwarder（SCM_RIGHTS）。
  * 返回：0 成功，-1 失败

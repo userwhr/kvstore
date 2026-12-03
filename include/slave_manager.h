@@ -29,6 +29,10 @@ int forwarder_reserve_slot(void);
 /* 释放预约（同步失败或启动线程失败时调用） */
 void forwarder_cancel_slot(void);
 
+/* 切换屏障：HOLD 让 forwarder 暂存增量，RESUME 先 flush 再实时 */
+int forwarder_hold(void);
+int forwarder_resume(void);
+
 /*
  * 把 Slave 连接的 fd 交给 forwarder（SCM_RIGHTS）。
  * 返回：0 成功，-1 失败
