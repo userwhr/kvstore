@@ -1025,13 +1025,23 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       break;
     }
 
+    /*
+     * 先构建内存快照：遍历期间 Reactor 不会执行任何写命令，
+     * 所以这份镜像就是同步起点。快照对象在落盘和 RDMA 之间共享。
+     */
+    rdb_snapshot_t *snap = rdb_snapshot_build();
+    if (!snap) {
+      length = sprintf(response, "-ERR snapshot build failed\r\n");
+      break;
+    }
+
     /* 注册此连接为 Slave */
     int reg_ret = slave_register(fd);
-    if (reg_ret == -1) {
-      length = sprintf(response, "-ERR max slaves reached\r\n");
-      break;
-    } else if (reg_ret == -2) {
-      length = sprintf(response, "-ERR already registered as slave\r\n");
+    if (reg_ret == -1 || reg_ret == -2) {
+      rdb_snapshot_put(snap);
+      length = sprintf(response, reg_ret == -2
+                                    ? "-ERR already registered as slave\r\n"
+                                    : "-ERR max slaves reached\r\n");
       break;
     }
 
@@ -1041,17 +1051,22 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
     /* 设置 per-slave 同步标志，阻止该 Slave 的写操作 */
     slave_set_syncing(fd, 1);
 
-    /* 执行 SAVE（将当前内存数据持久化到磁盘） */
+    /*
+     * 落盘与 RDMA 发送并行，二者只读同一块快照：
+     * 不再等待落盘完成，也不会出现"读到半截文件"。
+     * 关闭全量持久化时依然可以走内存快照同步。
+     */
     if (g_config.enable_full_persist == 1) {
-      dump_all_to_disk();
+      if (rdb_snapshot_persist(snap) != 0)
+        fprintf(stderr,
+                "[SYNC] persist snapshot failed, continue with memory copy\n");
     }
 
     /* 回复 +OK（先返回，让 Reactor 发送响应给 Slave） */
     length = sprintf(response, "+OK\r\n");
 
-    /* 在独立线程中执行 RDMA 传输 */
-    /* 不能阻塞 Reactor event loop，否则 +OK 响应无法发送 */
-    slave_start_sync(fd);
+    /* 线程接管 snap 的引用，在独立线程里做 RDMA 传输 */
+    slave_start_sync(fd, snap);
 
     break;
   }

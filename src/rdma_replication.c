@@ -819,7 +819,7 @@ cleanup:
  * 与 rdma_master_send_file 的区别：
  *   - 不打开文件，直接从内存缓冲区 data 中读取数据发送
  *   - data_size 指定数据大小
- *   - 适用于 kvs_log 已经通过 mmap 加载到内存的场景
+ *   - 适用于 rdb_snapshot_t 这类已冻结、可被多个异步使用者共享的内存快照
  *
  * 流程（同 testrdma/test_server.c 架构）:
  *   1. 创建 event_channel + listen_id
@@ -842,8 +842,9 @@ int rdma_master_send_mem(const void *data, size_t data_size, int rdma_port) {
 
   memset(&ctx, 0, sizeof(rdma_context_t));
 
-  if (!data || data_size == 0) {
-    fprintf(stderr, "[RDMA Master] Invalid data pointer or size\n");
+  /* data_size == 0 是合法的空库快照：只发 8 字节长度 0，跳过数据块 */
+  if (!data) {
+    fprintf(stderr, "[RDMA Master] Invalid data pointer\n");
     return -1;
   }
 

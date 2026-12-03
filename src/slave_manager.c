@@ -9,6 +9,7 @@
 #include "slave_manager.h"
 #include "config.h"
 #include "ebpf_forwarder.h"
+#include "rdma_replication.h"
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -313,62 +314,29 @@ int forwarder_send_add_slave(int slave_fd) {
  */
 typedef struct {
   int slave_fd;
+  rdb_snapshot_t *snap; /* 线程接管这个引用 */
 } sync_thread_arg_t;
 
 /*
- * SYNC 后处理线程：RDMA 传输
- * 在独立线程中执行，避免阻塞 Reactor event loop
- * 完成后将 slave fd 添加到 eBPF forwarder
+ * SYNC 后处理线程：RDMA 传输内存快照
+ * 在独立线程中执行，避免阻塞 Reactor event loop；
+ * 快照由 rdb_snapshot_build() 生成，落盘与发送共享同一块只读 buf。
+ * 完成后将 slave fd 添加到 eBPF forwarder。
  */
 static void *sync_thread_func(void *arg) {
   sync_thread_arg_t *st_arg = (sync_thread_arg_t *)arg;
   int slave_fd = st_arg->slave_fd;
+  rdb_snapshot_t *snap = st_arg->snap;
   free(st_arg);
 
-  /* sync 线程启动 */
+  /* 1. 直接发送内存快照（不再回读 RDB 文件） */
+  int rdma_ret =
+      rdma_master_send_mem(snap->buf, snap->len, g_config.slave_rdma_port);
+  rdb_snapshot_put(snap); /* RDMA 已复制完数据，释放本线程的引用 */
 
-  /* 1. 读取日志文件，通过 RDMA 发送给 Slave */
-  const void *sync_data = NULL;
-  size_t sync_size = 0;
-
-  FILE *fp = fopen(g_config.log_path, "rb");
-  if (fp) {
-    fseek(fp, 0, SEEK_END);
-    sync_size = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
-
-    if (sync_size > 0) {
-      char *file_data = (char *)malloc(sync_size);
-      if (file_data) {
-        size_t read_ret = fread(file_data, 1, sync_size, fp);
-        if (read_ret == sync_size) {
-          sync_data = file_data;
-        } else {
-          free(file_data);
-          sync_data = NULL;
-          sync_size = 0;
-        }
-      }
-    }
-    fclose(fp);
-  }
-
-  if (sync_data && sync_size > 0) {
-    /* RDMA 传输开始 */
-
-    extern int rdma_master_send_mem(const void *data, size_t size, int port);
-    int rdma_ret =
-        rdma_master_send_mem(sync_data, sync_size, g_config.slave_rdma_port);
-    free((void *)sync_data);
-    if (rdma_ret != 0) {
-      fprintf(stderr, "[SYNC] RDMA data transfer failed for slave fd=%d\n",
-              slave_fd);
-      slave_set_syncing(slave_fd, 0);
-      slave_unregister(slave_fd);
-      return NULL;
-    }
-    /* RDMA 传输完成 */
-  } else {
+  if (rdma_ret != 0) {
+    fprintf(stderr, "[SYNC] RDMA data transfer failed for slave fd=%d\n",
+            slave_fd);
     slave_set_syncing(slave_fd, 0);
     slave_unregister(slave_fd);
     return NULL;
@@ -391,13 +359,32 @@ static void *sync_thread_func(void *arg) {
 
 /*
  * 启动 Slave 同步（在独立线程中执行 RDMA 传输）
- * 供 kvstore.c 的 SYNC case 调用
+ * 供 kvstore.c 的 SYNC case 调用；snap 的引用转交给本函数。
  */
-void slave_start_sync(int slave_fd) {
-  sync_thread_arg_t *st_arg = (sync_thread_arg_t *)malloc(sizeof(sync_thread_arg_t));
+void slave_start_sync(int slave_fd, rdb_snapshot_t *snap) {
+  sync_thread_arg_t *st_arg =
+      (sync_thread_arg_t *)malloc(sizeof(sync_thread_arg_t));
+  if (!st_arg) {
+    fprintf(stderr, "[SYNC] malloc sync thread arg failed\n");
+    rdb_snapshot_put(snap);
+    slave_set_syncing(slave_fd, 0);
+    slave_unregister(slave_fd);
+    return;
+  }
+
   st_arg->slave_fd = slave_fd;
+  st_arg->snap = snap;
+
   pthread_t sync_thread;
-  pthread_create(&sync_thread, NULL, &sync_thread_func, st_arg);
+  int rc = pthread_create(&sync_thread, NULL, &sync_thread_func, st_arg);
+  if (rc != 0) {
+    fprintf(stderr, "[SYNC] pthread_create failed: %s\n", strerror(rc));
+    free(st_arg);
+    rdb_snapshot_put(snap);
+    slave_set_syncing(slave_fd, 0);
+    slave_unregister(slave_fd);
+    return;
+  }
   pthread_detach(sync_thread);
 }
 
