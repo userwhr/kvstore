@@ -194,6 +194,18 @@ static int lr_emit_cb(const char *value, size_t len, void *ctx) {
 }
 
 // tokens中是不包括\r\n的
+
+/* 写命令白名单：从节点只读检查使用（GET 等读命令不在其中） */
+static int cmdIsWrite(int cmd) {
+  return (cmd == KVS_CMD_SET || cmd == KVS_CMD_DEL || cmd == KVS_CMD_MOD ||
+          cmd == KVS_CMD_RSET || cmd == KVS_CMD_RDEL || cmd == KVS_CMD_RMOD ||
+          cmd == KVS_CMD_HSET || cmd == KVS_CMD_HDEL || cmd == KVS_CMD_HMOD ||
+          cmd == KVS_CMD_SKSET || cmd == KVS_CMD_SKDEL || cmd == KVS_CMD_SKMOD ||
+          cmd == KVS_CMD_LPUSH || cmd == KVS_CMD_RPUSH ||
+          cmd == KVS_CMD_LPOP || cmd == KVS_CMD_RPOP ||
+          cmd == KVS_CMD_BLPOP || cmd == KVS_CMD_BRPOP ||
+          cmd == SAVE || cmd == FLUSHALL);
+}
 kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
                                  char *response, int resp_cap) {
   kvs_result_t result = {0};
@@ -224,35 +236,14 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
   int cmd = cmdHashLookup(tokens[0], strlen(tokens[0]));
   if (cmd < 0) cmd = KVS_CMD_MAX;  /* 未知命令 */
 
-  // ====================== 主从同步锁检查 ======================
-  // 如果当前 fd 是正在同步的 Slave，阻止其写操作
-  // 注意：一对多模式下，不同 Slave 独立同步，互不影响
-  if (g_config.enable_slave && is_slave_fd(fd) && is_slave_syncing(fd)) {
-    {
-      int is_write = 0;
-      if ((cmd >= KVS_CMD_SET && cmd <= KVS_CMD_DEL) ||   // array: SET, DEL
-          (cmd == KVS_CMD_MOD) ||                         // array: MOD
-          (cmd >= KVS_CMD_RSET && cmd <= KVS_CMD_RDEL) || // rbtree: RSET, RDEL
-          (cmd == KVS_CMD_RMOD) ||                        // rbtree: RMOD
-          (cmd >= KVS_CMD_HSET && cmd <= KVS_CMD_HDEL) || // hash: HSET, HDEL
-          (cmd == KVS_CMD_HMOD) ||                        // hash: HMOD
-          (cmd >= KVS_CMD_SKSET &&
-           cmd <= KVS_CMD_SKDEL) || // skiplist: SKSET, SKDEL
-          (cmd == KVS_CMD_SKMOD) || // skiplist: SKMOD
-          (cmd >= KVS_CMD_LPUSH &&
-           cmd <= KVS_CMD_RPOP) ||    // list: LPUSH, RPUSH, LPOP, RPOP
-          (cmd == KVS_CMD_BLPOP) ||   // list: BLPOP（会弹出元素）
-          (cmd == KVS_CMD_BRPOP) ||   // list: BRPOP（会弹出元素）
-          (cmd == SAVE) ||          // SAVE
-          (cmd == FLUSHALL)) {      // FLUSHALL
-        is_write = 1;
-      }
-      if (is_write) {
-        length = sprintf(response, "-SYNC Syncing in progress\r\n");
-        result.len = strlen(response);
-        return result;
-      }
-    }
+  // ====================== 从节点只读检查 ======================
+  // 从节点只接受 Master 复制连接（g_slave_fd）上的写命令，普通客户端只读
+  if (g_config.enable_slave && g_slave_fd >= 0 && fd != g_slave_fd &&
+      cmdIsWrite(cmd)) {
+    length = sprintf(response,
+                     "-READONLY You can't write against a read only replica.\r\n");
+    result.len = strlen(response);
+    return result;
   }
   // ==========================================================
 
@@ -260,12 +251,6 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
   switch (cmd) {
   // 数组 SET（兼容 Redis：key 存在时覆盖）
   case KVS_CMD_SET:
-    if (g_config.enable_slave && is_slave_fd(fd)) {
-      length =
-          sprintf(response,
-                  "-READONLY You can't write against a read only replica.\r\n");
-      break;
-    }
     if (count != 3) {
       length = sprintf(response, "-syntax error\r\n");
       break;
@@ -311,12 +296,6 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
 
   // 数组 DEL
   case KVS_CMD_DEL:
-    if (g_config.enable_slave && is_slave_fd(fd)) {
-      length =
-          sprintf(response,
-                  "-READONLY You can't write against a read only replica.\r\n");
-      break;
-    }
     if (count != 2) {
       length = sprintf(response, "-syntax error\r\n");
       break;
@@ -334,12 +313,6 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
 
   // 数组 MOD
   case KVS_CMD_MOD:
-    if (g_config.enable_slave && is_slave_fd(fd)) {
-      length =
-          sprintf(response,
-                  "-READONLY You can't write against a read only replica.\r\n");
-      break;
-    }
     if (count != 3) {
       length = sprintf(response, "-syntax error\r\n");
       break;
@@ -371,12 +344,6 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
 
   // 红黑树 RSET
   case KVS_CMD_RSET:
-    if (g_config.enable_slave && is_slave_fd(fd)) {
-      length =
-          sprintf(response,
-                  "-READONLY You can't write against a read only replica.\r\n");
-      break;
-    }
     if (count != 3) {
       length = sprintf(response, "-syntax error\r\n");
       break;
@@ -417,12 +384,6 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
 
   // 红黑树 RDEL
   case KVS_CMD_RDEL:
-    if (g_config.enable_slave && is_slave_fd(fd)) {
-      length =
-          sprintf(response,
-                  "-READONLY You can't write against a read only replica.\r\n");
-      break;
-    }
     if (count != 2) {
       length = sprintf(response, "-syntax error\r\n");
       break;
@@ -443,12 +404,6 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
 
   // 红黑树 RMOD
   case KVS_CMD_RMOD:
-    if (g_config.enable_slave && is_slave_fd(fd)) {
-      length =
-          sprintf(response,
-                  "-READONLY You can't write against a read only replica.\r\n");
-      break;
-    }
     if (count != 3) {
       length = sprintf(response, "-syntax error\r\n");
       break;
@@ -480,12 +435,6 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
 
   // 哈希 HSET
   case KVS_CMD_HSET:
-    if (g_config.enable_slave && is_slave_fd(fd)) {
-      length =
-          sprintf(response,
-                  "-READONLY You can't write against a read only replica.\r\n");
-      break;
-    }
     if (count != 3) {
       length = sprintf(response, "-syntax error\r\n");
       break;
@@ -524,12 +473,6 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
 
   // 哈希 HDEL
   case KVS_CMD_HDEL:
-    if (g_config.enable_slave && is_slave_fd(fd)) {
-      length =
-          sprintf(response,
-                  "-READONLY You can't write against a read only replica.\r\n");
-      break;
-    }
     if (count != 2) {
       length = sprintf(response, "-syntax error\r\n");
       break;
@@ -545,12 +488,6 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
 
   // 哈希 HMOD
   case KVS_CMD_HMOD:
-    if (g_config.enable_slave && is_slave_fd(fd)) {
-      length =
-          sprintf(response,
-                  "-READONLY You can't write against a read only replica.\r\n");
-      break;
-    }
     if (count != 3) {
       length = sprintf(response, "-syntax error\r\n");
       break;
@@ -582,12 +519,6 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
 
   // 跳表 SKSET
   case KVS_CMD_SKSET:
-    if (g_config.enable_slave && is_slave_fd(fd)) {
-      length =
-          sprintf(response,
-                  "-READONLY You can't write against a read only replica.\r\n");
-      break;
-    }
     if (count != 3) {
       length = sprintf(response, "-syntax error\r\n");
       break;
@@ -628,12 +559,6 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
 
   // 跳表 SKDEL
   case KVS_CMD_SKDEL:
-    if (g_config.enable_slave && is_slave_fd(fd)) {
-      length =
-          sprintf(response,
-                  "-READONLY You can't write against a read only replica.\r\n");
-      break;
-    }
     if (count != 2) {
       length = sprintf(response, "-syntax error\r\n");
       break;
@@ -649,12 +574,6 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
 
   // 跳表 SKMOD
   case KVS_CMD_SKMOD:
-    if (g_config.enable_slave && is_slave_fd(fd)) {
-      length =
-          sprintf(response,
-                  "-READONLY You can't write against a read only replica.\r\n");
-      break;
-    }
     if (count != 3) {
       length = sprintf(response, "-syntax error\r\n");
       break;
@@ -690,12 +609,6 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
   case KVS_CMD_RPUSH: {
     int left = (cmd == KVS_CMD_LPUSH);
     const char *name = left ? "lpush" : "rpush";
-    if (g_config.enable_slave && is_slave_fd(fd)) {
-      length = snprintf(response, (size_t)resp_cap,
-                        "-READONLY You can't write against a read only "
-                        "replica.\r\n");
-      break;
-    }
     if (count < 3) {
       length = resp_wrong_args(response, resp_cap, name);
       break;
@@ -738,12 +651,6 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
   case KVS_CMD_RPOP: {
     int left = (cmd == KVS_CMD_LPOP);
     const char *name = left ? "lpop" : "rpop";
-    if (g_config.enable_slave && is_slave_fd(fd)) {
-      length = snprintf(response, (size_t)resp_cap,
-                        "-READONLY You can't write against a read only "
-                        "replica.\r\n");
-      break;
-    }
     if (count != 2) {
       length = resp_wrong_args(response, resp_cap, name);
       break;
@@ -787,12 +694,6 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
   case KVS_CMD_BRPOP: {
     int left = (cmd == KVS_CMD_BLPOP);
     const char *name = left ? "blpop" : "brpop";
-    if (g_config.enable_slave && is_slave_fd(fd)) {
-      length = snprintf(response, (size_t)resp_cap,
-                        "-READONLY You can't write against a read only "
-                        "replica.\r\n");
-      break;
-    }
     if (count < 3) {
       length = resp_wrong_args(response, resp_cap, name);
       break;
@@ -1017,57 +918,44 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       break;
     }
 
-    /* 检查是否超过最大 Slave 数量 */
-    if (slave_count() >= g_config.max_slaves) {
+    /* 数量上限由 forwarder 统一维护：先预约一个名额 */
+    int slot_ret = forwarder_reserve_slot();
+    if (slot_ret != 0) {
       length = sprintf(response,
-                        "-ERR max slaves (%d) reached\r\n",
-                        g_config.max_slaves);
+                        slot_ret == -1
+                            ? "-ERR max slaves reached\r\n"
+                            : "-ERR forwarder unavailable\r\n");
       break;
     }
 
     /*
-     * 先构建内存快照：遍历期间 Reactor 不会执行任何写命令，
-     * 所以这份镜像就是同步起点。快照对象在落盘和 RDMA 之间共享。
+     * 构建内存快照：遍历期间 Reactor 不会执行任何写命令，
+     * 所以这份镜像就是同步起点。
      */
     rdb_snapshot_t *snap = rdb_snapshot_build();
     if (!snap) {
+      forwarder_cancel_slot();
       length = sprintf(response, "-ERR snapshot build failed\r\n");
       break;
     }
 
-    /* 注册此连接为 Slave */
-    int reg_ret = slave_register(fd);
-    if (reg_ret == -1 || reg_ret == -2) {
-      rdb_snapshot_put(snap);
-      length = sprintf(response, reg_ret == -2
-                                    ? "-ERR already registered as slave\r\n"
-                                    : "-ERR max slaves reached\r\n");
-      break;
-    }
-
-    /* 标记此连接为 Slave 节点 */
-    result.client_type = CLIENT_TYPE_SLAVE;
-
-    /* 设置 per-slave 同步标志，阻止该 Slave 的写操作 */
-    slave_set_syncing(fd, 1);
-
-    /*
-     * 落盘与 RDMA 发送并行，二者只读同一块快照：
-     * 不再等待落盘完成，也不会出现"读到半截文件"。
-     * 关闭全量持久化时依然可以走内存快照同步。
-     */
+    /* 落盘与 RDMA 发送并行，二者只读同一块快照 */
     if (g_config.enable_full_persist == 1) {
       if (rdb_snapshot_persist(snap) != 0)
         fprintf(stderr,
                 "[SYNC] persist snapshot failed, continue with memory copy\n");
     }
 
-    /* 回复 +OK（先返回，让 Reactor 发送响应给 Slave） */
+    /* 先起 RDMA 线程；失败则释放预约并回错误，不发送 +OK */
+    if (slave_start_sync(fd, snap) != 0) {
+      forwarder_cancel_slot();
+      length = sprintf(response, "-ERR cannot start sync\r\n");
+      break;
+    }
+
+    /* 标记此连接为 Slave，并回复 +OK（由 Reactor 发送） */
+    result.client_type = CLIENT_TYPE_SLAVE;
     length = sprintf(response, "+OK\r\n");
-
-    /* 线程接管 snap 的引用，在独立线程里做 RDMA 传输 */
-    slave_start_sync(fd, snap);
-
     break;
   }
   case ECHO: {

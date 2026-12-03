@@ -4,20 +4,22 @@
  *
  * 完整流程：
  *   1. 从磁盘加载数据（全量持久化 + 增量日志）
- *   2. 启动 Reactor（监听端口，处理客户端请求）
+ *   2. 启动 eBPF forwarder 子进程（forwarder_start）：XDP 在第一个 SYNC 前就绪
+ *   3. 启动 Reactor（监听端口，处理客户端请求）
  *      - 收到 SYNC 命令时，在 kvs_filter_protocol 的 case SYNC 中：
- *        a. 回复 +OK
- *        b. 通过 RDMA 传输全量数据
- *        c. 加载 XDP 程序
- *        d. fork eBPF forwarder 子进程
- *      - reactor.c 的 recv_cb 检测到 SLAVE 节点时，保存 g_slave_fd
- *      - eBPF forwarder 子进程使用 g_slave_fd 转发写命令
+ *        a. 向 forwarder 预约一个从节点名额（RESERVE）
+ *        b. 遍历生成内存快照（RDMA 和落盘共享）
+ *        c. 回复 +OK
+ *        d. 独立线程 RDMA 传输 → 成功后 ADD(SCM_RIGHTS) 把连接交给 forwarder
+ *      - 交接之后增量由 forwarder 直接写 Slave 连接；
+ *        Reactor 只在该 fd 上保留 EPOLLRDHUP，用于断连时回收
  * ============================================================================
  */
 #include "master_service.h"
 #include "config.h"
 #include "kvs_persist.h"
 #include "kvstore.h"
+#include "slave_manager.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/time.h>
@@ -60,6 +62,12 @@ int start_master(void) {
    *   3. case SYNC 中执行 RDMA 传输 + XDP 加载 + fork forwarder
    *   4. recv_cb 检测到 CLIENT_TYPE_SLAVE，保存 g_slave_fd
    */
+  /* 启动 eBPF forwarder：保证第一次 SYNC 之前 XDP 已就绪 */
+  if (forwarder_start() != 0) {
+    fprintf(stderr,
+            "[Master] eBPF forwarder start failed; replication disabled\n");
+  }
+
   printf("[Master] Starting reactor on port %d\n", g_config.port);
   react_entrence(g_config.port, kvs_filter_protocol);
 

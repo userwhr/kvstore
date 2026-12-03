@@ -123,6 +123,14 @@ static void conn_update_events(int fd) {
   conn_t *c = &conn_list[fd];
   if (c->fd != fd) return;
 
+  /* Master 上已交给 forwarder 的 Slave 连接：只保留断连通知，不再读数据 */
+  if (c->is_slave && !g_config.enable_slave) {
+    int ev = EPOLLRDHUP;
+    if (c->send_queue_cnt > 0) ev |= EPOLLOUT;
+    set_event(fd, ev, 0);
+    return;
+  }
+
   int ev = EPOLLIN;
   if (c->state == CONN_BLOCKED) ev |= EPOLLRDHUP;
   if (c->send_queue_cnt > 0) ev |= EPOLLOUT;
@@ -326,10 +334,7 @@ static void close_conn(int fd) {
 
   if (conn->is_slave) {
     fprintf(stderr, "[Reactor] Slave fd=%d disconnected\n", fd);
-    extern void forwarder_send_remove_slave(int fd);
-    forwarder_send_remove_slave(fd);
-    extern void slave_unregister(int fd);
-    slave_unregister(fd);
+    /* forwarder 会通过 EOF/EPIPE 自行检测并 close 自己的 fd 副本 */
   }
   free(conn->rbuffer);
   conn->rbuffer = NULL;
@@ -501,17 +506,8 @@ static int process_buffered(int fd) {
     }
 
     kvs_result_t kvs_ret;
-    if (is_slave_fd(fd) && g_config.enable_slave == 1) {
-      char tmp_response[1024];
-      kvs_ret = kvs_filter_protocol(fd, tokens, msg, paramCnt + 1,
-                                    tmp_response, sizeof(tmp_response));
-      if (kvs_ret.len > 0 && kvs_ret.len < cap && curr_off >= 0 &&
-          curr_off < BUFFER_LENGTH)
-        memcpy(conn->wbuffer + curr_off, tmp_response, (size_t)kvs_ret.len);
-    } else {
-      kvs_ret = kvs_filter_protocol(fd, tokens, msg, paramCnt + 1,
-                                    conn->wbuffer + curr_off, cap);
-    }
+    kvs_ret = kvs_filter_protocol(fd, tokens, msg, paramCnt + 1,
+                                  conn->wbuffer + curr_off, cap);
     int curr_len = kvs_ret.len;
 
     if (kvs_ret.list_pushed) g_ready_pending = 1;
@@ -552,6 +548,10 @@ static int process_buffered(int fd) {
 int recv_cb(int fd) {
   conn_t *conn = &conn_list[fd];
   if (conn->fd != fd) return -1;
+
+  /* Master 上已交给 forwarder 的 Slave 连接：不读数据，只等 RDHUP 清理 */
+  if (!g_config.enable_slave && conn->is_slave)
+    return 0;
 
   if (ensure_rbuffer(conn) != 0) {
     close_conn(fd);
@@ -650,12 +650,18 @@ int send_cb(int fd) {
   }
 
   /*
-   * Master 上一旦把 SYNC 的 +OK 发给 Slave，就把该 fd 从 epoll 摘除：
-   * 后续写命令由 eBPF forwarder 直接写 socket，Reactor 不再处理它。
-   * （保持原有行为，避免把 Slave 的回包当成新命令解析）
+   * Master 上 +OK 发完后，不再读取该 Slave 连接：
+   * 增量由 forwarder 直接写 socket；Reactor 只保留断连通知，
+   * 用于在 Slave 断开时回收 fd（写使用的是另一份 SCM_RIGHTS 引用）。
    */
-  if (!g_config.enable_slave && is_slave_fd(fd)) {
-    epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
+  if (!g_config.enable_slave && conn->is_slave) {
+    set_event(fd, EPOLLRDHUP, 0);
+    /* FIN 可能早于本次注册到达（ET 不会补发边沿），补一次探测 */
+    char probe;
+    if (recv(fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT) == 0) {
+      close_conn(fd);
+      return 0;
+    }
     return 0;
   }
 
