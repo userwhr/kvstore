@@ -1014,6 +1014,8 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
     #else
     malloc_trim(0);
     #endif
+    /* FLUSHALL 不写 AOF，但属于状态变更，要进复制 backlog */
+    result.need_repl = 1;
     length = sprintf(response, "+OK\r\n");
     break;
   }

@@ -28,6 +28,7 @@ typedef struct {
   int len;         // 响应长度（原返回值）
   int client_type; // 客户端类型：CLIENT_TYPE_NORMAL 或 CLIENT_TYPE_SLAVE
   int need_aof;    // 是否需要 AOF 落盘（写命令成功时为 1，写入原始 msg）
+  int need_repl;   // 是否需要写入复制 backlog（need_aof 之外的补充，如 FLUSHALL）
   // ---- List/阻塞扩展（FEAT-001） ----
   int no_reply;       // 1 = 命令已挂起为阻塞态，本次不产生任何响应
   int list_pushed;    // 1 = 本次执行了 LPUSH/RPUSH，需要唤醒阻塞等待者
