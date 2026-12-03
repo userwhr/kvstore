@@ -23,6 +23,7 @@
 #define REPL_TABLE_MAGIC 0x5245504Cu     /* "REPL" */
 #define REPL_TABLE_END_MAGIC 0x454E4452u /* "RDNE" */
 #define REPL_TABLE_VERSION 1u
+#define REPL_TABLE_FLAG_FINAL 0x1u /* 最后一帧：从节点应用完即可启动 reactor */
 
 /* 全量同步阶段在 SYNC 连接上的握手消息（含结尾换行） */
 #define REPL_RESTORE_DONE_MSG "RESTORE_DONE\n"
@@ -34,6 +35,8 @@
 typedef struct __attribute__((packed)) {
   uint32_t magic;
   uint32_t version;
+  uint32_t flags;    /* REPL_TABLE_FLAG_FINAL */
+  uint32_t reserved;
   uint64_t base_seq;
   uint64_t last_seq;
   uint64_t count;
@@ -55,6 +58,13 @@ int repl_recv_all(int fd, void *buf, size_t len, int timeout_ms);
  */
 int repl_table_send(int fd, uint64_t base_seq, uint64_t last_seq,
                     int timeout_ms);
+
+/*
+ * 发送一帧；(base_seq, last_seq] 为本帧条目。
+ * final=0 时从节点应用后继续等下一帧；final=1 表示同步表结束。
+ */
+int repl_table_send_frame(int fd, uint64_t base_seq, uint64_t last_seq,
+                          int final, int timeout_ms);
 
 /* 接收完成后回调；返回 0 继续，非 0 视为失败 */
 typedef int (*repl_apply_fn)(const char *blob, size_t len, void *ctx);

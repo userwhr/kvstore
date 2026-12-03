@@ -80,8 +80,8 @@ int repl_recv_all(int fd, void *buf, size_t len, int timeout_ms) {
   return 0;
 }
 
-int repl_table_send(int fd, uint64_t base_seq, uint64_t last_seq,
-                    int timeout_ms) {
+int repl_table_send_frame(int fd, uint64_t base_seq, uint64_t last_seq,
+                          int final, int timeout_ms) {
   if (fd < 0 || last_seq < base_seq)
     return -1;
 
@@ -89,6 +89,7 @@ int repl_table_send(int fd, uint64_t base_seq, uint64_t last_seq,
   memset(&hdr, 0, sizeof(hdr));
   hdr.magic = REPL_TABLE_MAGIC;
   hdr.version = REPL_TABLE_VERSION;
+  hdr.flags = final ? REPL_TABLE_FLAG_FINAL : 0;
   hdr.base_seq = base_seq;
   hdr.last_seq = last_seq;
   hdr.count = last_seq - base_seq;
@@ -125,8 +126,13 @@ int repl_table_send(int fd, uint64_t base_seq, uint64_t last_seq,
   return repl_send_all(fd, &end, sizeof(end), timeout_ms);
 }
 
-int repl_table_recv_apply(int fd, repl_apply_fn apply, void *ctx,
-                          int timeout_ms) {
+int repl_table_send(int fd, uint64_t base_seq, uint64_t last_seq,
+                    int timeout_ms) {
+  return repl_table_send_frame(fd, base_seq, last_seq, 1, timeout_ms);
+}
+
+static int recv_one_frame(int fd, repl_apply_fn apply, void *ctx,
+                          int timeout_ms, int *is_final) {
   if (fd < 0)
     return -1;
 
@@ -188,10 +194,27 @@ int repl_table_recv_apply(int fd, repl_apply_fn apply, void *ctx,
     goto fail;
   }
 
+  if (is_final)
+    *is_final = (hdr.flags & REPL_TABLE_FLAG_FINAL) != 0;
+
   free(blob);
   return 0;
 
 fail:
   free(blob);
   return -1;
+}
+
+int repl_table_recv_apply(int fd, repl_apply_fn apply, void *ctx,
+                          int timeout_ms) {
+  if (fd < 0)
+    return -1;
+
+  for (;;) {
+    int final = 0;
+    if (recv_one_frame(fd, apply, ctx, timeout_ms, &final) != 0)
+      return -1;
+    if (final)
+      return 0;
+  }
 }
