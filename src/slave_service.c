@@ -6,12 +6,14 @@
  *   1. 通过 TCP 连接 Master，发送 SYNC 命令
  *   2. 通过 RDMA 接收全量数据到内存缓冲区
  *   3. 加载数据到 KV 存储
- *   4. 将 SYNC 阶段的 TCP 连接 fd 保存到全局 g_slave_fd
- *   5. 启动 Reactor（将 g_slave_fd 注册到 epoll，统一处理写命令和客户端请求）
+ *   4. 发 RESTORE_DONE，等待并应用增量同步表（同一 TCP 连接）
+ *   5. 发 TABLE_DONE，把 SYNC 连接保存为 g_slave_fd
+ *   6. 启动 Reactor，处理后续实时增量
  *
  * 关键设计：
- *   - SYNC 阶段的 TCP 连接保持不断，后续直接用于接收写命令
- *   - 写命令接收由 Reactor 的 epoll 统一管理，不需要独立线程
+ *   - 全量同步和增量补发复用同一条 TCP 连接，TCP 保序；
+ *   - slave 在启动 Reactor 之前同步读完同步表，所以实时增量一定排在表后面；
+ *   - 表应用通过 AOF 命令解析器完成（与 AOF 回放同源）。
  * ============================================================================
  */
 #include "slave_service.h"
@@ -19,13 +21,28 @@
 #include "kvs_persist.h"
 #include "kvstore.h"
 #include "rdma_replication.h"
+#include "repl_table.h"
 #include "server.h"
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+/* 同步表的应用回调：交给 AOF 命令解析器逐条执行 */
+static int apply_table_blob(const char *blob, size_t len, void *ctx) {
+  (void)ctx;
+
+  file_content_t fc;
+  memset(&fc, 0, sizeof(fc));
+  fc.file_fd = -1;
+  fc.file_data = (char *)blob;
+  fc.file_size = len;
+
+  return AOF_commands_from_mmap(&fc);
+}
 
 int start_slave(void) {
   int sockfd = -1;
@@ -85,7 +102,6 @@ int start_slave(void) {
   /* ========== 注意：不关闭 sockfd！后续用于接收写命令 ========== */
 
   /* ========== 第4步：通过 RDMA 接收全量数据到内存缓冲区 ========== */
-
   ret = rdma_slave_recv_file(g_config.slave_of_ip, g_config.slave_rdma_port,
                              &rdma_data, &rdma_size);
   if (ret != 0) {
@@ -103,21 +119,42 @@ int start_slave(void) {
   fc.file_size = rdma_size;
 
   snapshot_restore_from_mmap(&fc);
+  free(rdma_data);
+  rdma_data = NULL;
 
-  /* ========== 第6步：保存 slave fd 到全局变量 ========== */
+  /* ========== 第6步：同步表握手（同一条 TCP 连接） ========== */
   /*
-   * 将 SYNC 阶段的 TCP 连接 fd 保存到全局 g_slave_fd。
-   * Reactor 启动时会检查 g_config.enable_slave，如果为 true
-   * 则将 g_slave_fd 注册到 epoll，用 recv_cb 统一处理写命令。
+   * 先转非阻塞：repl_send_all/repl_recv_all 内部用 poll 做超时，
+   * 避免从节点半路消失时永久阻塞。
    */
+  int flags = fcntl(sockfd, F_GETFL, 0);
+  if (flags >= 0)
+    fcntl(sockfd, F_SETFL, flags | O_NONBLOCK);
+
+  if (repl_send_all(sockfd, REPL_RESTORE_DONE_MSG,
+                    strlen(REPL_RESTORE_DONE_MSG), 30000) != 0) {
+    fprintf(stderr, "[Slave] send RESTORE_DONE failed\n");
+    close(sockfd);
+    return -1;
+  }
+
+  if (repl_table_recv_apply(sockfd, apply_table_blob, NULL, 120000) != 0) {
+    fprintf(stderr, "[Slave] apply replication table failed\n");
+    close(sockfd);
+    return -1;
+  }
+
+  if (repl_send_all(sockfd, REPL_TABLE_DONE_MSG, strlen(REPL_TABLE_DONE_MSG),
+                    30000) != 0) {
+    fprintf(stderr, "[Slave] send TABLE_DONE failed\n");
+    close(sockfd);
+    return -1;
+  }
+
+  /* ========== 第7步：保存 slave fd 到全局变量 ========== */
   g_slave_fd = sockfd;
 
-  /* ========== 第7步：启动 Reactor 服务 ========== */
-  /*
-   * Reactor 的 react_entrence 会检查 g_config.enable_slave，
-   * 如果为 true，将 g_slave_fd 注册到 epoll。
-   * 之后 Master 发来的写命令会通过 recv_cb 处理。
-   */
+  /* ========== 第8步：启动 Reactor 服务 ========== */
   react_entrence(g_config.port, kvs_filter_protocol);
 
   return 0;

@@ -1,6 +1,7 @@
 #include "kvstore.h"
 #include "config.h"
 #include "list.h"
+#include "repl_backlog.h"
 #include "server.h"
 #include "slave_manager.h"
 #include "traversal.h"
@@ -946,8 +947,14 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
                 "[SYNC] persist snapshot failed, continue with memory copy\n");
     }
 
+    /*
+     * 快照对应的 seq：遍历期间没有写执行，所以 build 之后读到的
+     * current_seq 就是快照包含的最后一条；同步表从 base_seq+1 开始。
+     */
+    uint64_t base_seq = repl_current_seq();
+
     /* 先起 RDMA 线程；失败则释放预约并回错误，不发送 +OK */
-    if (slave_start_sync(fd, snap) != 0) {
+    if (slave_start_sync(fd, snap, base_seq) != 0) {
       forwarder_cancel_slot();
       length = sprintf(response, "-ERR cannot start sync\r\n");
       break;

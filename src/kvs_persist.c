@@ -1,5 +1,6 @@
 #include "config.h"
 #include "kvstore.h"
+#include "hash.h"
 #include "resp.h"
 #include <strings.h>
 #include <fcntl.h>
@@ -41,13 +42,17 @@ enum {
   FILE_LPOP,
   FILE_RPOP,
 
+  /* 复制表补充：AOF 不写 FLUSHALL，但同步表里可能出现 */
+  FILE_FLUSHALL,
+
   FILE_CMD_MAX // 指令总数（用于循环匹配）
 };
 // 【必须配套】指令名称数组（和上面枚举一一对应）
 const char *file_command[] = {"set",  "del",   "mod",   "rset",
                               "rdel", "rmod",  "hset",  "hdel",
                               "hmod", "skset", "skdel", "skmod",
-                              "lpush", "rpush", "lpop",  "rpop"};
+                              "lpush", "rpush", "lpop",  "rpop",
+                              "flushall"};
 /**
  * @brief 初始化：仅打开文件 + 保存基础信息（只open一次）
  * @param filename 文件名
@@ -222,6 +227,31 @@ static int mmapProtocal(char *tokens[], int token_cnt) {
     int left = (cmd == FILE_LPOP);
     if (token_cnt < 2 || global_list == NULL) break;
     free(list_pop(global_list, tokens[1], left, NULL));
+    break;
+  }
+
+  /* 全量/增量复制表可能出现 FLUSHALL（AOF 不写，但状态确实变了） */
+  case FILE_FLUSHALL: {
+    if (g_config.enable_array) {
+      array_destory(global_array);
+      array_creat(global_array);
+    }
+    if (g_config.enable_rbtree) {
+      rbtree_destroy(global_rbtree);
+      rbtree_create(global_rbtree);
+    }
+    if (g_config.enable_hash) {
+      hash_destory(global_hash);
+      hash_creat(global_hash, DEFAULT_TABLE_SIZE);
+    }
+    if (g_config.enable_skiplist) {
+      skiplist_destory(global_skiplist);
+      skiplist_creat(global_skiplist);
+    }
+    if (global_list) {
+      list_store_destroy(global_list);
+      list_store_init(global_list, LIST_INIT_BUCKETS);
+    }
     break;
   }
 
