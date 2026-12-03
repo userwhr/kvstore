@@ -24,6 +24,10 @@
 #define REPL_TABLE_END_MAGIC 0x454E4452u /* "RDNE" */
 #define REPL_TABLE_VERSION 1u
 
+/* 全量同步阶段在 SYNC 连接上的握手消息（含结尾换行） */
+#define REPL_RESTORE_DONE_MSG "RESTORE_DONE\n"
+#define REPL_TABLE_DONE_MSG "TABLE_DONE\n"
+
 /* 单次同步表允许的最大字节数（防御异常/恶意数据） */
 #define REPL_TABLE_MAX_BYTES (256u * 1024u * 1024u)
 

@@ -18,7 +18,10 @@
 #include "config.h"
 #include "ebpf_forwarder.h"
 #include "rdma_replication.h"
+#include "repl_backlog.h"
+#include "repl_table.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -199,32 +202,75 @@ int forwarder_send_add_slave(int slave_fd) {
 
 typedef struct {
   int slave_fd;
+  uint64_t base_seq;    /* 快照对应的 seq：同步表从 base_seq+1 开始 */
   rdb_snapshot_t *snap; /* 线程接管这个引用 */
 } sync_thread_arg_t;
 
 /*
- * SYNC 后处理线程：RDMA 传输内存快照。
- * RDMA 成功后把 fd 交给 forwarder；任何一步失败都释放预约。
+ * SYNC 后处理线程：
+ *   RDMA 快照 → 等 RESTORE_DONE → 发同步表 → ADD 交给 forwarder。
+ * 任何一步失败都释放预约。
  */
 static void *sync_thread_func(void *arg) {
   sync_thread_arg_t *st_arg = (sync_thread_arg_t *)arg;
   int slave_fd = st_arg->slave_fd;
+  uint64_t base_seq = st_arg->base_seq;
   rdb_snapshot_t *snap = st_arg->snap;
   free(st_arg);
 
-  /* 1. 直接发送内存快照 */
+  /*
+   * 用 dup 做握手和发表：reactor 仍持有原 fd 做 RDHUP 感知，
+   * 即使从节点断开、reactor 关掉原 fd，这个 dup 也不会被 fd 复用误伤。
+   */
+  int sfd = dup(slave_fd);
+  if (sfd < 0) {
+    fprintf(stderr, "[SYNC] dup slave fd failed: %s\n", strerror(errno));
+    rdb_snapshot_put(snap);
+    forwarder_cancel_slot();
+    return NULL;
+  }
+  int flags = fcntl(sfd, F_GETFL, 0);
+  if (flags >= 0)
+    fcntl(sfd, F_SETFL, flags | O_NONBLOCK);
+
+  /* 1. RDMA 发送内存快照 */
   int rdma_ret =
       rdma_master_send_mem(snap->buf, snap->len, g_config.slave_rdma_port);
-  rdb_snapshot_put(snap); /* RDMA 已复制完数据，释放本线程的引用 */
-
+  rdb_snapshot_put(snap);
   if (rdma_ret != 0) {
     fprintf(stderr, "[SYNC] RDMA data transfer failed for slave fd=%d\n",
             slave_fd);
+    close(sfd);
     forwarder_cancel_slot();
     return NULL;
   }
 
-  /* 2. RDMA 完成：把连接交给 forwarder，预约转为正式席位 */
+  /* 2. 等从节点加载完快照 */
+  char msg[32] = {0};
+  size_t mlen = strlen(REPL_RESTORE_DONE_MSG);
+  if (repl_recv_all(sfd, msg, mlen, 30000) != 0 ||
+      memcmp(msg, REPL_RESTORE_DONE_MSG, mlen) != 0) {
+    fprintf(stderr, "[SYNC] RESTORE_DONE handshake failed for fd=%d\n",
+            slave_fd);
+    close(sfd);
+    forwarder_cancel_slot();
+    return NULL;
+  }
+
+  /* 3. 发同步表 (base_seq, 当前 seq] */
+  uint64_t last_seq = repl_current_seq();
+  if (last_seq < base_seq)
+    last_seq = base_seq;
+  if (repl_table_send(sfd, base_seq, last_seq, 60000) != 0) {
+    fprintf(stderr, "[SYNC] send replication table failed for fd=%d\n",
+            slave_fd);
+    close(sfd);
+    forwarder_cancel_slot();
+    return NULL;
+  }
+  close(sfd);
+
+  /* 4. 表已全部进入 socket：把连接交给 forwarder，开始实时增量 */
   if (forwarder_send_add_slave(slave_fd) != 0) {
     fprintf(stderr, "[SYNC] Failed to send slave fd=%d to forwarder\n", slave_fd);
     forwarder_cancel_slot();
@@ -239,7 +285,7 @@ static void *sync_thread_func(void *arg) {
  * 供 kvstore.c 的 SYNC case 调用；snap 的引用转交给本函数。
  * 返回：0 成功，-1 失败（失败时已 put snap）
  */
-int slave_start_sync(int slave_fd, rdb_snapshot_t *snap) {
+int slave_start_sync(int slave_fd, rdb_snapshot_t *snap, uint64_t base_seq) {
   sync_thread_arg_t *st_arg =
       (sync_thread_arg_t *)malloc(sizeof(sync_thread_arg_t));
   if (!st_arg) {
@@ -249,6 +295,7 @@ int slave_start_sync(int slave_fd, rdb_snapshot_t *snap) {
   }
 
   st_arg->slave_fd = slave_fd;
+  st_arg->base_seq = base_seq;
   st_arg->snap = snap;
 
   pthread_t sync_thread;

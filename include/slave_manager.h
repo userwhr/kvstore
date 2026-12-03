@@ -13,6 +13,7 @@
  */
 
 #include <pthread.h>
+#include <stdint.h>
 
 #include "traversal.h"
 
@@ -40,7 +41,7 @@ int forwarder_send_add_slave(int slave_fd);
  * 创建失败时由本函数 put。
  * 返回：0 成功，-1 失败
  */
-int slave_start_sync(int slave_fd, rdb_snapshot_t *snap);
+int slave_start_sync(int slave_fd, rdb_snapshot_t *snap, uint64_t base_seq);
 
 /* 信号处理：通知 forwarder 退出并等待 */
 void slave_manager_shutdown(void);
