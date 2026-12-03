@@ -56,4 +56,8 @@ typedef struct conn {
 } conn_t;
 int set_event(int fd, int event, int flag);
 int event_register(int fd, int event);
+
+/* 主线程暂停屏障（复制交接用）：reactor_pause 返回 0 表示已停在命令边界 */
+int reactor_pause(int timeout_ms);
+void reactor_resume(void);
 #endif
