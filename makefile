@@ -7,7 +7,7 @@ LINK =$(BUILD)array.o $(BUILD)reactor.o $(BUILD)rbtree.o \
 	$(BUILD)kvs_mempool.o $(BUILD)resp.o $(BUILD)io_uringTodesk.o \
 	$(BUILD)traversal.o $(BUILD)config.o $(BUILD)rdma_replication.o \
 	$(BUILD)master_service.o $(BUILD)slave_service.o $(BUILD)ebpf_forwarder.o \
-	$(BUILD)slave_manager.o $(BUILD)repl_backlog.o
+	$(BUILD)slave_manager.o $(BUILD)repl_backlog.o $(BUILD)repl_table.o
 RDMA_LIBS = -libverbs -lrdmacm
 Jemalloc = -ljemalloc
 Include_path = ./include/
@@ -49,6 +49,14 @@ repl-unit-asan:
 	$(CC) -O1 -g -fsanitize=address -fno-omit-frame-pointer $(SRC)repl_backlog.c test/test_repl_backlog.c -I $(Include_path) -o $(BUILD)test_repl_backlog_asan -lpthread
 	ASAN_OPTIONS=detect_leaks=1 ./$(BUILD)test_repl_backlog_asan
 
+repl-table-unit:
+	$(CC) -O2 -g $(SRC)repl_table.c $(SRC)repl_backlog.c test/test_repl_table.c -I $(Include_path) -o $(BUILD)test_repl_table -lpthread
+	./$(BUILD)test_repl_table
+
+repl-table-unit-asan:
+	$(CC) -O1 -g -fsanitize=address -fno-omit-frame-pointer $(SRC)repl_table.c $(SRC)repl_backlog.c test/test_repl_table.c -I $(Include_path) -o $(BUILD)test_repl_table_asan -lpthread
+	ASAN_OPTIONS=detect_leaks=1 ./$(BUILD)test_repl_table_asan
+
 # 功能 / 并发 / 持久化验收（自动起停服务，端口 6390/6395）
 test-list: kvstore
 	./scripts/run_list_tests.sh
@@ -87,6 +95,7 @@ compile:
 	gcc -O2 -DUSE_JEMALLOC -c $(SRC)slave_service.c -o $(BUILD)slave_service.o -I $(Include_path) && \
 	gcc -O2 -DUSE_JEMALLOC -c $(SRC)ebpf_forwarder.c -o $(BUILD)ebpf_forwarder.o -I $(Include_path) && \
 	gcc -O2 -DUSE_JEMALLOC -c $(SRC)repl_backlog.c -o $(BUILD)repl_backlog.o -I $(Include_path) && \
+	gcc -O2 -DUSE_JEMALLOC -c $(SRC)repl_table.c -o $(BUILD)repl_table.o -I $(Include_path) && \
 	gcc -O2 -DUSE_JEMALLOC -c $(SRC)slave_manager.c -o $(BUILD)slave_manager.o -I $(Include_path)
 
 compile_debug:
@@ -109,6 +118,7 @@ compile_debug:
 	gcc -O2 -g -DUSE_JEMALLOC -c $(SRC)slave_service.c -o $(BUILD)slave_service.o -I $(Include_path) && \
 	gcc -O2 -g -DUSE_JEMALLOC -c $(SRC)ebpf_forwarder.c -o $(BUILD)ebpf_forwarder.o -I $(Include_path) && \
 	gcc -O2 -g -DUSE_JEMALLOC -c $(SRC)repl_backlog.c -o $(BUILD)repl_backlog.o -I $(Include_path) && \
+	gcc -O2 -g -DUSE_JEMALLOC -c $(SRC)repl_table.c -o $(BUILD)repl_table.o -I $(Include_path) && \
 	gcc -O2 -g -DUSE_JEMALLOC -c $(SRC)slave_manager.c -o $(BUILD)slave_manager.o -I $(Include_path)
 
 clean:
@@ -137,4 +147,5 @@ compile_nojemalloc:
 	gcc -O2 -c $(SRC)slave_service.c -o $(BUILD)slave_service.o -I $(Include_path) && \
 	gcc -O2 -c $(SRC)ebpf_forwarder.c -o $(BUILD)ebpf_forwarder.o -I $(Include_path) && \
 	gcc -O2 -c $(SRC)repl_backlog.c -o $(BUILD)repl_backlog.o -I $(Include_path) && \
+	gcc -O2 -c $(SRC)repl_table.c -o $(BUILD)repl_table.o -I $(Include_path) && \
 	gcc -O2 -c $(SRC)slave_manager.c -o $(BUILD)slave_manager.o -I $(Include_path)
