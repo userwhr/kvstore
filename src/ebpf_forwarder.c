@@ -43,6 +43,8 @@ int g_forward_count = 0;
 #define FORWARDER_MAX_SLAVES 32
 static int forwarder_slaves[FORWARDER_MAX_SLAVES];
 static int forwarder_slave_count = 0;
+static int forwarder_reserved = 0; /* 已预约、尚未 ADD 的名额 */
+static int forwarder_max_slaves = FORWARDER_MAX_SLAVES;
 
 /*
  * 添加 Slave fd 到 forwarder 的转发列表
@@ -74,13 +76,17 @@ int ebpf_forwarder_add_slave(int slave_fd) {
 }
 
 /*
- * 从 forwarder 的转发列表移除 Slave fd
+ * 从 forwarder 的转发列表移除 Slave fd。
+ * forwarder 持有的是一个独立的 fd 引用（SCM_RIGHTS 复制而来），
+ * 移除时必须自己 close，否则连接会一直停在 CLOSE_WAIT。
  */
 void ebpf_forwarder_remove_slave(int slave_fd) {
   for (int i = 0; i < FORWARDER_MAX_SLAVES; i++) {
     if (forwarder_slaves[i] == slave_fd) {
       forwarder_slaves[i] = -1;
-      forwarder_slave_count--;
+      if (forwarder_slave_count > 0)
+        forwarder_slave_count--;
+      close(slave_fd);
       break;
     }
   }
@@ -596,8 +602,8 @@ static void flush_resp_buf(void) {
 }
 
 /*
- * 处理 UDS 消息（从主进程接收 slave fd）
- * 返回：0=正常, -1=收到 QUIT 命令
+ * 处理一条 UDS 消息（预约 / 接收 slave fd / 退出）
+ * 返回：1=处理了一条, 0=没有待处理消息, -1=收到 QUIT 或连接断开
  */
 static int handle_uds_message(int uds_fd) {
   char buf[64];
@@ -632,23 +638,31 @@ static int handle_uds_message(int uds_fd) {
   }
 
   /* 解析命令 */
-  if (strncmp(buf, "ADD", 3) == 0 && recv_fd >= 0) {
-    int ret = ebpf_forwarder_add_slave(recv_fd);
-    if (ret == 0) {
-      /* slave fd 接收成功 */
+  if (strncmp(buf, "RESERVE", 7) == 0) {
+    if (forwarder_slave_count + forwarder_reserved < forwarder_max_slaves) {
+      forwarder_reserved++;
+      send(uds_fd, "OK", 2, MSG_NOSIGNAL);
     } else {
+      send(uds_fd, "FULL", 4, MSG_NOSIGNAL);
+    }
+  } else if (strncmp(buf, "CANCEL", 6) == 0) {
+    if (forwarder_reserved > 0)
+      forwarder_reserved--;
+  } else if (strncmp(buf, "ADD", 3) == 0 && recv_fd >= 0) {
+    if (forwarder_reserved > 0) {
+      /* 预约转正式席位 */
+      forwarder_reserved--;
+    } else if (forwarder_slave_count >= forwarder_max_slaves) {
+      fprintf(stderr, "[Forwarder] ADD without reservation but full\n");
+      close(recv_fd);
+      return 1;
+    }
+
+    int ret = ebpf_forwarder_add_slave(recv_fd);
+    if (ret != 0) {
       fprintf(stderr, "[Forwarder] Failed to add slave fd=%d (ret=%d)\n",
               recv_fd, ret);
       close(recv_fd);
-    }
-  } else if (strncmp(buf, "REM", 3) == 0) {
-    int fd_to_remove = -1;
-    if (n > 4) {
-      fd_to_remove = atoi(buf + 4);
-    }
-    if (fd_to_remove >= 0) {
-      ebpf_forwarder_remove_slave(fd_to_remove);
-      /* slave fd 移除成功 */
     }
   } else if (strncmp(buf, "QUIT", 4) == 0) {
     return -1;
@@ -657,7 +671,7 @@ static int handle_uds_message(int uds_fd) {
       close(recv_fd);
   }
 
-  return 0;
+  return 1;
 }
 
 int ebpf_forwarder_run(int uds_fd) {
@@ -671,6 +685,12 @@ int ebpf_forwarder_run(int uds_fd) {
   /* 初始化 slave 数组 */
   forwarder_slaves_init();
 
+  /* 从配置读取从节点上限（forwarder 也加载同一份 kvstore.conf） */
+  forwarder_max_slaves = g_config.max_slaves;
+  if (forwarder_max_slaves <= 0 ||
+      forwarder_max_slaves > FORWARDER_MAX_SLAVES)
+    forwarder_max_slaves = FORWARDER_MAX_SLAVES;
+
   /* 设置 UDS 为非阻塞 */
   if (uds_fd >= 0) {
     int flags = fcntl(uds_fd, F_GETFL, 0);
@@ -681,12 +701,13 @@ int ebpf_forwarder_run(int uds_fd) {
   extern volatile int g_shutdown_requested;
 
   while (!g_shutdown_requested) {
-    /* 处理 UDS 消息（从主进程接收/移除 slave fd） */
+    /* 处理所有已到达的 UDS 消息（预约 / ADD / QUIT） */
     if (uds_fd >= 0) {
-      int uds_ret = handle_uds_message(uds_fd);
-      if (uds_ret < 0) {
-        break;
+      int uds_ret;
+      while ((uds_ret = handle_uds_message(uds_fd)) > 0) {
       }
+      if (uds_ret < 0)
+        break;
     }
 
     /* drain 所有 slave 的响应 */

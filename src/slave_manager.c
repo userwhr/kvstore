@@ -1,9 +1,17 @@
 /*
  * ============================================================================
- * Slave 连接管理模块
+ * Slave 同步管理模块
  *
- * 管理多个 Slave 连接的 fd、同步状态
- * 支持一对多主从同步
+ * 职责：
+ *   1. 启动 eBPF forwarder 子进程（master 启动时调用）
+ *   2. 通过 UDS 与 forwarder 通信：
+ *        RESERVE / CANCEL   —— 全量同步前预约名额
+ *        ADD + SCM_RIGHTS   —— RDMA 完成后把 Slave 连接的 fd 交给 forwarder
+ *        QUIT               —— 退出
+ *   3. 在独立线程里完成 RDMA 全量传输
+ *
+ * 从节点数量上限由 forwarder 维护（established + reserved < max_slaves），
+ * master 不再保存 Slave fd 表；连接本身只用于让 Reactor 感知断连。
  * ============================================================================
  */
 #include "slave_manager.h"
@@ -11,6 +19,7 @@
 #include "ebpf_forwarder.h"
 #include "rdma_replication.h"
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -20,20 +29,27 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+/* 等待 forwarder 回复的超时（ms）：forwarder 主循环 poll 周期为 10ms */
+#define FORWARDER_REPLY_TIMEOUT_MS 500
+
 /* ==================== Forwarder 进程管理 ==================== */
 static pid_t g_forwarder_pid = -1;
 static int g_forwarder_started = 0;
+static int g_uds_fd = -1;
+static pthread_mutex_t g_uds_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /*
- * 启动 eBPF forwarder 子进程（按需启动，第一个 Slave 注册时调用）
+ * 启动 eBPF forwarder 子进程。
+ * 在 master 启动时调用，保证第一次 SYNC 前 XDP 已就绪。
  * 返回：0 成功，-1 失败
  */
-static int start_forwarder(void) {
+int forwarder_start(void) {
   if (g_forwarder_started)
     return 0;
 
   int sv[2];
-  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
+  /* SEQPACKET：保留消息边界，避免 ADD/ADD 两条消息被流式 socket 粘在一起 */
+  if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) < 0) {
     fprintf(stderr, "[SYNC] socketpair failed: %s\n", strerror(errno));
     return -1;
   }
@@ -64,219 +80,90 @@ static int start_forwarder(void) {
 
     fprintf(stderr, "[Forwarder] exec failed: %s\n", strerror(errno));
     _exit(EXIT_FAILURE);
-  } else {
-    /* ===== 父进程 ===== */
-    close(sv[1]);
-    g_forwarder_pid = pid;
-    forwarder_set_uds_fd(sv[0]);
-    g_forwarder_started = 1;
   }
 
+  /* ===== 父进程 ===== */
+  close(sv[1]);
+  g_forwarder_pid = pid;
+  g_uds_fd = sv[0];
+  g_forwarder_started = 1;
   return 0;
 }
 
-/* ==================== Slave fd 管理 ==================== */
-#define MAX_SLAVES 16
-static int slave_fds[MAX_SLAVES];        // Slave fd 数组（固定大小）
-static int slave_syncing[MAX_SLAVES];    // per-slave 同步状态
-static int slave_count_val = 0;          // 当前 Slave 数量
-static int slave_initialized = 0;        // 是否已初始化
-static pthread_mutex_t slave_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* ==================== UDS 命令（统一加锁） ==================== */
 
-/* 初始化 slave 数组 */
-static void slave_ensure_init(void) {
-  if (!slave_initialized) {
-    for (int i = 0; i < MAX_SLAVES; i++) {
-      slave_fds[i] = -1;
-      slave_syncing[i] = 0;
-    }
-    slave_initialized = 1;
-  }
-}
-
-/*
- * 查找 fd 在 slave_fds 数组中的索引，返回 -1 表示未找到
- */
-static int slave_find_index(int fd) {
-  for (int i = 0; i < MAX_SLAVES; i++) {
-    if (slave_fds[i] == fd)
-      return i;
-  }
-  return -1;
-}
-
-/*
- * 注册 Slave 连接
- * 返回：0 成功，-1 超过上限，-2 已存在
- */
-int slave_register(int fd) {
-  pthread_mutex_lock(&slave_mutex);
-  slave_ensure_init();
-
-  /* 检查是否已存在 */
-  if (slave_find_index(fd) >= 0) {
-    pthread_mutex_unlock(&slave_mutex);
-    return -2;
-  }
-
-  /* 检查是否超过上限 */
-  if (slave_count_val >= MAX_SLAVES) {
-    pthread_mutex_unlock(&slave_mutex);
-    return -1;
-  }
-
-  /* 找一个空位插入 */
-  for (int i = 0; i < MAX_SLAVES; i++) {
-    if (slave_fds[i] == -1) {
-      slave_fds[i] = fd;
-      slave_syncing[i] = 0;
-      slave_count_val++;
-      pthread_mutex_unlock(&slave_mutex);
-
-      /* 第一个 Slave 注册时，按需启动 forwarder 和加载 XDP */
-      if (!g_forwarder_started) {
-        start_forwarder();
-      }
-
-      return 0;
-    }
-  }
-
-  pthread_mutex_unlock(&slave_mutex);
-  return -1; /* 不应该到这里 */
-}
-
-/*
- * 移除 Slave 连接
- */
-void slave_unregister(int fd) {
-  pthread_mutex_lock(&slave_mutex);
-  int idx = slave_find_index(fd);
-  if (idx >= 0) {
-    slave_fds[idx] = -1;
-    slave_syncing[idx] = 0;
-    slave_count_val--;
-    /* slave 注销 */
-  }
-  pthread_mutex_unlock(&slave_mutex);
-}
-
-/*
- * 检查 fd 是否为 Slave
- */
-int is_slave_fd(int fd) {
-  if (fd < 0)
-    return 0;
-  pthread_mutex_lock(&slave_mutex);
-  int result = (slave_find_index(fd) >= 0) ? 1 : 0;
-  pthread_mutex_unlock(&slave_mutex);
-  return result;
-}
-
-/*
- * 获取当前 Slave 数量
- */
-int slave_count(void) {
-  pthread_mutex_lock(&slave_mutex);
-  int cnt = slave_count_val;
-  pthread_mutex_unlock(&slave_mutex);
-  return cnt;
-}
-
-/*
- * 获取所有 Slave fd 的副本（调用者需要 free）
- * count：输出参数，返回 fd 数量
- */
-int *slave_get_fds(int *count) {
-  pthread_mutex_lock(&slave_mutex);
-  slave_ensure_init();
-
-  int *fds = (int *)malloc(slave_count_val * sizeof(int));
-  if (!fds) {
-    *count = 0;
-    pthread_mutex_unlock(&slave_mutex);
-    return NULL;
-  }
-
-  int idx = 0;
-  for (int i = 0; i < MAX_SLAVES; i++) {
-    if (slave_fds[i] >= 0) {
-      fds[idx++] = slave_fds[i];
-    }
-  }
-  *count = idx;
-  pthread_mutex_unlock(&slave_mutex);
-  return fds;
-}
-
-/*
- * 检查是否有任何 Slave 正在同步
- */
-int is_any_slave_syncing(void) {
-  pthread_mutex_lock(&slave_mutex);
-  for (int i = 0; i < MAX_SLAVES; i++) {
-    if (slave_fds[i] >= 0 && slave_syncing[i]) {
-      pthread_mutex_unlock(&slave_mutex);
-      return 1;
-    }
-  }
-  pthread_mutex_unlock(&slave_mutex);
-  return 0;
-}
-
-/*
- * 检查指定 Slave 是否正在同步
- */
-int is_slave_syncing(int fd) {
-  pthread_mutex_lock(&slave_mutex);
-  int idx = slave_find_index(fd);
-  int syncing = (idx >= 0) ? slave_syncing[idx] : 0;
-  pthread_mutex_unlock(&slave_mutex);
-  return syncing;
-}
-
-/*
- * 设置 per-slave 同步状态
- */
-void slave_set_syncing(int fd, int val) {
-  pthread_mutex_lock(&slave_mutex);
-  int idx = slave_find_index(fd);
-  if (idx >= 0) {
-    slave_syncing[idx] = val;
-  }
-  pthread_mutex_unlock(&slave_mutex);
-}
-
-/* ==================== Unix Domain Socket 通信 ==================== */
-int g_uds_fd = -1;  /* 主进程端的 UDS fd */
-
-/*
- * 设置 UDS fd（由 main.c 创建 socketpair 后调用）
- */
-void forwarder_set_uds_fd(int fd) {
-  g_uds_fd = fd;
-}
-
-/*
- * 通过 UDS 向 forwarder 发送 REMOVE_SLAVE 命令
- */
-void forwarder_send_remove_slave(int slave_fd) {
+/* 调用方必须持有 g_uds_mutex */
+static int uds_send_locked(const char *buf, size_t len) {
   if (g_uds_fd < 0)
-    return;
-
-  char buf[32];
-  snprintf(buf, sizeof(buf), "REM %d", slave_fd);
-  send(g_uds_fd, buf, strlen(buf), MSG_NOSIGNAL);
+    return -1;
+  ssize_t n = send(g_uds_fd, buf, len, MSG_NOSIGNAL);
+  return (n == (ssize_t)len) ? 0 : -1;
 }
 
 /*
- * 通过 UDS 向 forwarder 发送 ADD_SLAVE 命令（附带 fd）
+ * 向 forwarder 预约一个从节点名额。
+ * 返回：0=预约成功，-1=已满，-2=通信失败
+ */
+int forwarder_reserve_slot(void) {
+  if (g_uds_fd < 0)
+    return -2;
+
+  int rc = -2;
+
+  pthread_mutex_lock(&g_uds_mutex);
+
+  /* 丢弃上一次超时可能残留的回复，保证读到的是本次请求的响应 */
+  char stale[32];
+  while (recv(g_uds_fd, stale, sizeof(stale), MSG_DONTWAIT) > 0) {
+  }
+
+  if (uds_send_locked("RESERVE", 7) != 0)
+    goto out;
+
+  struct pollfd pfd = {.fd = g_uds_fd, .events = POLLIN};
+  if (poll(&pfd, 1, FORWARDER_REPLY_TIMEOUT_MS) <= 0) {
+    fprintf(stderr, "[SYNC] forwarder RESERVE timeout\n");
+    /* UDS 是保序的：补一个 CANCEL，避免名额被永久占住 */
+    uds_send_locked("CANCEL", 6);
+    goto out;
+  }
+
+  char reply[32];
+  ssize_t n = recv(g_uds_fd, reply, sizeof(reply) - 1, MSG_DONTWAIT);
+  if (n <= 0) {
+    fprintf(stderr, "[SYNC] forwarder RESERVE reply failed: %s\n",
+            strerror(errno));
+    goto out;
+  }
+  reply[n] = '\0';
+
+  if (strncmp(reply, "OK", 2) == 0) {
+    rc = 0;
+  } else if (strncmp(reply, "FULL", 4) == 0) {
+    rc = -1;
+  } else {
+    fprintf(stderr, "[SYNC] unexpected forwarder reply: %s\n", reply);
+  }
+
+out:
+  pthread_mutex_unlock(&g_uds_mutex);
+  return rc;
+}
+
+/* 释放一个已预约但未能完成同步的名额 */
+void forwarder_cancel_slot(void) {
+  pthread_mutex_lock(&g_uds_mutex);
+  uds_send_locked("CANCEL", 6);
+  pthread_mutex_unlock(&g_uds_mutex);
+}
+
+/*
+ * 通过 UDS 把 Slave 连接 fd 交给 forwarder（SCM_RIGHTS）。
  * 返回：0 成功，-1 失败
  */
 int forwarder_send_add_slave(int slave_fd) {
-  if (g_uds_fd < 0) {
+  if (g_uds_fd < 0)
     return -1;
-  }
 
   char buf[] = "ADD";
   struct msghdr msg = {0};
@@ -296,32 +183,28 @@ int forwarder_send_add_slave(int slave_fd) {
   cmsg->cmsg_len = CMSG_LEN(sizeof(int));
   *(int *)CMSG_DATA(cmsg) = slave_fd;
 
-  ssize_t ret = sendmsg(g_uds_fd, &msg, 0);
+  pthread_mutex_lock(&g_uds_mutex);
+  ssize_t ret = sendmsg(g_uds_fd, &msg, MSG_NOSIGNAL);
+  pthread_mutex_unlock(&g_uds_mutex);
+
   if (ret < 0) {
     fprintf(stderr, "[SYNC] Failed to send ADD_SLAVE via UDS: %s\n",
             strerror(errno));
     return -1;
   }
-
-  /* slave fd 已发送给 forwarder */
   return 0;
 }
 
 /* ==================== SYNC 同步线程 ==================== */
 
-/*
- * SYNC 后处理线程参数
- */
 typedef struct {
   int slave_fd;
   rdb_snapshot_t *snap; /* 线程接管这个引用 */
 } sync_thread_arg_t;
 
 /*
- * SYNC 后处理线程：RDMA 传输内存快照
- * 在独立线程中执行，避免阻塞 Reactor event loop；
- * 快照由 rdb_snapshot_build() 生成，落盘与发送共享同一块只读 buf。
- * 完成后将 slave fd 添加到 eBPF forwarder。
+ * SYNC 后处理线程：RDMA 传输内存快照。
+ * RDMA 成功后把 fd 交给 forwarder；任何一步失败都释放预约。
  */
 static void *sync_thread_func(void *arg) {
   sync_thread_arg_t *st_arg = (sync_thread_arg_t *)arg;
@@ -329,7 +212,7 @@ static void *sync_thread_func(void *arg) {
   rdb_snapshot_t *snap = st_arg->snap;
   free(st_arg);
 
-  /* 1. 直接发送内存快照（不再回读 RDB 文件） */
+  /* 1. 直接发送内存快照 */
   int rdma_ret =
       rdma_master_send_mem(snap->buf, snap->len, g_config.slave_rdma_port);
   rdb_snapshot_put(snap); /* RDMA 已复制完数据，释放本线程的引用 */
@@ -337,39 +220,32 @@ static void *sync_thread_func(void *arg) {
   if (rdma_ret != 0) {
     fprintf(stderr, "[SYNC] RDMA data transfer failed for slave fd=%d\n",
             slave_fd);
-    slave_set_syncing(slave_fd, 0);
-    slave_unregister(slave_fd);
+    forwarder_cancel_slot();
     return NULL;
   }
 
-  /* 2. RDMA 完成，通过 UDS 将 slave fd 传递给 eBPF forwarder */
-  int add_ret = forwarder_send_add_slave(slave_fd);
-  if (add_ret != 0) {
+  /* 2. RDMA 完成：把连接交给 forwarder，预约转为正式席位 */
+  if (forwarder_send_add_slave(slave_fd) != 0) {
     fprintf(stderr, "[SYNC] Failed to send slave fd=%d to forwarder\n", slave_fd);
-    slave_set_syncing(slave_fd, 0);
-    slave_unregister(slave_fd);
+    forwarder_cancel_slot();
     return NULL;
   }
-
-  /* 3. 释放同步锁，恢复写操作 */
-  slave_set_syncing(slave_fd, 0);
 
   return NULL;
 }
 
 /*
- * 启动 Slave 同步（在独立线程中执行 RDMA 传输）
+ * 启动 Slave 同步（在独立线程中执行 RDMA 传输）。
  * 供 kvstore.c 的 SYNC case 调用；snap 的引用转交给本函数。
+ * 返回：0 成功，-1 失败（失败时已 put snap）
  */
-void slave_start_sync(int slave_fd, rdb_snapshot_t *snap) {
+int slave_start_sync(int slave_fd, rdb_snapshot_t *snap) {
   sync_thread_arg_t *st_arg =
       (sync_thread_arg_t *)malloc(sizeof(sync_thread_arg_t));
   if (!st_arg) {
     fprintf(stderr, "[SYNC] malloc sync thread arg failed\n");
     rdb_snapshot_put(snap);
-    slave_set_syncing(slave_fd, 0);
-    slave_unregister(slave_fd);
-    return;
+    return -1;
   }
 
   st_arg->slave_fd = slave_fd;
@@ -381,21 +257,24 @@ void slave_start_sync(int slave_fd, rdb_snapshot_t *snap) {
     fprintf(stderr, "[SYNC] pthread_create failed: %s\n", strerror(rc));
     free(st_arg);
     rdb_snapshot_put(snap);
-    slave_set_syncing(slave_fd, 0);
-    slave_unregister(slave_fd);
-    return;
+    return -1;
   }
+
   pthread_detach(sync_thread);
+  return 0;
 }
 
 /*
  * 信号处理：通知 forwarder 退出并等待
  */
 void slave_manager_shutdown(void) {
-  /* 通知 forwarder 子进程退出 */
-  if (g_uds_fd >= 0) {
+  /*
+   * 这里不拿 g_uds_mutex：信号可能打断正在持有该锁的 RESERVE/ADD，
+   * 在信号处理里再去 lock 会死锁。QUIT 是 SEQPACKET 上的单条消息，
+   * 即使和别的消息交错也不会破坏协议。
+   */
+  if (g_uds_fd >= 0)
     send(g_uds_fd, "QUIT", 4, MSG_NOSIGNAL);
-  }
 
   /* 等待 forwarder 子进程退出 */
   if (g_forwarder_pid > 0) {

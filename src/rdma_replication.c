@@ -39,6 +39,7 @@
 #include <fcntl.h>
 #include <infiniband/verbs.h>
 #include <pthread.h>
+#include <poll.h>
 #include <rdma/rdma_cma.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -224,11 +225,28 @@ static int rdma_wait_completions(rdma_context_t *ctx, int num_completions) {
 }
 
 /*
- * 等待一个 RDMA CM 事件并检查类型
+ * 等待一个 RDMA CM 事件并检查类型。
+ * 加超时：从节点在 +OK 之后可能根本没来连 RDMA（进程退出/网络问题），
+ * 没有超时会让 sync 线程永久挂住，并一直占着预约名额。
  */
+#define RDMA_CM_WAIT_TIMEOUT_MS 10000
+
 static int rdma_wait_cm_event(struct rdma_event_channel *channel,
                               struct rdma_cm_event **event,
                               enum rdma_cm_event_type expected) {
+  struct pollfd pfd = {.fd = channel->fd, .events = POLLIN};
+  int pr = poll(&pfd, 1, RDMA_CM_WAIT_TIMEOUT_MS);
+  if (pr == 0) {
+    fprintf(stderr, "rdma cm event timeout (%d ms)\n", RDMA_CM_WAIT_TIMEOUT_MS);
+    return -1;
+  }
+  if (pr < 0) {
+    if (errno == EINTR)
+      return -1;
+    fprintf(stderr, "rdma cm poll failed: %s\n", strerror(errno));
+    return -1;
+  }
+
   int ret = rdma_get_cm_event(channel, event);
   if (ret) {
     fprintf(stderr, "rdma_get_cm_event failed: %s\n", strerror(errno));

@@ -3,10 +3,12 @@
 
 /*
  * ============================================================================
- * Slave 连接管理模块
+ * Slave 同步管理模块
  *
- * 管理多个 Slave 连接的 fd、同步状态
- * 支持一对多主从同步
+ * 负责 forwarder 子进程、UDS 协议（RESERVE/CANCEL/ADD/QUIT）
+ * 以及 RDMA 全量传输线程。
+ *
+ * 从节点数量上限由 forwarder 判断；master 不维护 Slave fd 表。
  * ============================================================================
  */
 
@@ -14,33 +16,33 @@
 
 #include "traversal.h"
 
-/* UDS fd（在 slave_manager.c 中定义） */
-extern int g_uds_fd;
+/* 启动 eBPF forwarder 子进程（master 启动时调用；重复调用是空操作） */
+int forwarder_start(void);
 
-/* Slave 管理 API */
-int slave_register(int fd);       // 注册 Slave，返回 0 成功，-1 超过上限，-2 已存在
-void slave_unregister(int fd);    // 移除 Slave
-int is_slave_fd(int fd);          // 检查 fd 是否为 Slave
-int slave_count(void);            // 当前 Slave 数量
-int *slave_get_fds(int *count);   // 获取所有 Slave fd 数组（调用者 free）
-int is_any_slave_syncing(void);   // 检查是否有 Slave 正在同步
-int is_slave_syncing(int fd);     // 检查指定 Slave 是否正在同步
-void slave_set_syncing(int fd, int val);  // 设置 per-slave 同步状态
+/*
+ * 预约一个从节点名额。
+ * 返回：0=预约成功，-1=已满，-2=通信失败
+ */
+int forwarder_reserve_slot(void);
 
-/* UDS 通信 API */
-void forwarder_set_uds_fd(int fd);         // 设置与 forwarder 的 UDS fd
-int forwarder_send_add_slave(int fd);      // 通知 forwarder 添加 slave fd
-void forwarder_send_remove_slave(int fd);  // 通知 forwarder 移除 slave fd
+/* 释放预约（同步失败或启动线程失败时调用） */
+void forwarder_cancel_slot(void);
 
-/* SYNC 同步 API */
+/*
+ * 把 Slave 连接的 fd 交给 forwarder（SCM_RIGHTS）。
+ * 返回：0 成功，-1 失败
+ */
+int forwarder_send_add_slave(int slave_fd);
+
 /*
  * 启动 Slave 同步（独立线程里通过 RDMA 发送内存快照）。
  * 调用方把 snap 的引用转交给本函数：线程负责在发送结束后 put，
  * 创建失败时由本函数 put。
+ * 返回：0 成功，-1 失败
  */
-void slave_start_sync(int slave_fd, rdb_snapshot_t *snap);
+int slave_start_sync(int slave_fd, rdb_snapshot_t *snap);
 
-/* 信号处理 */
-void slave_manager_shutdown(void);  // 通知 forwarder 退出并等待
+/* 信号处理：通知 forwarder 退出并等待 */
+void slave_manager_shutdown(void);
 
 #endif // SLAVE_MANAGER_H
