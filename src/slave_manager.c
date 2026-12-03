@@ -20,6 +20,7 @@
 #include "rdma_replication.h"
 #include "repl_backlog.h"
 #include "repl_table.h"
+#include "server.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -300,25 +301,70 @@ static void *sync_thread_func(void *arg) {
     return NULL;
   }
 
-  /* 3. 发同步表 (base_seq, 当前 seq] */
-  uint64_t last_seq = repl_current_seq();
-  if (last_seq < base_seq)
-    last_seq = base_seq;
-  if (repl_table_send(sfd, base_seq, last_seq, 60000) != 0) {
-    fprintf(stderr, "[SYNC] send replication table failed for fd=%d\n",
-            slave_fd);
+  /*
+   * 3. 先发追赶帧（final=0）：主线程继续跑，slave 边收边应用。
+   *    这一步覆盖 RDMA 期间积累的大部分增量。
+   */
+  uint64_t h1 = repl_current_seq();
+  if (h1 < base_seq)
+    h1 = base_seq;
+  if (repl_table_send_frame(sfd, base_seq, h1, 0, 120000) != 0) {
+    fprintf(stderr, "[SYNC] send catch-up table failed for fd=%d\n", slave_fd);
+    close(sfd);
+    forwarder_cancel_slot();
+    return NULL;
+  }
+
+  /*
+   * 4. 暂停主线程，固定 H2，然后 HOLD forwarder。
+   *    暂停后不再有新写执行，最终帧 (h1, h2] 就是完整残余。
+   *    HOLD 放在暂停之后：避免把已进表的命令再缓冲一遍（重复）。
+   *    注意：pause ack 到 HOLD 之间抓到的命令会漏给新 slave，
+   *    这个窗口只有一次 UDS 往返，属于已知的残余窗口。
+   */
+  if (reactor_pause(2000) != 0) {
+    fprintf(stderr, "[SYNC] reactor pause failed for fd=%d\n", slave_fd);
+    close(sfd);
+    forwarder_cancel_slot();
+    return NULL;
+  }
+
+  uint64_t h2 = repl_current_seq();
+  if (h2 < h1)
+    h2 = h1;
+
+  if (forwarder_hold() != 0) {
+    fprintf(stderr, "[SYNC] forwarder HOLD failed for fd=%d\n", slave_fd);
+    reactor_resume();
+    close(sfd);
+    forwarder_cancel_slot();
+    return NULL;
+  }
+
+  if (repl_table_send_frame(sfd, h1, h2, 1, 60000) != 0) {
+    fprintf(stderr, "[SYNC] send final table failed for fd=%d\n", slave_fd);
+    forwarder_resume();
+    reactor_resume();
     close(sfd);
     forwarder_cancel_slot();
     return NULL;
   }
   close(sfd);
 
-  /* 4. 表已全部进入 socket：把连接交给 forwarder，开始实时增量 */
+  /*
+   * 5. 交接：表已经在 socket 里；ADD 后 forwarder 才能写，
+   *    RESUME 先 flush 暂停期间缓存（post-H2），再恢复主线程。
+   */
   if (forwarder_send_add_slave(slave_fd) != 0) {
     fprintf(stderr, "[SYNC] Failed to send slave fd=%d to forwarder\n", slave_fd);
+    forwarder_resume();
+    reactor_resume();
     forwarder_cancel_slot();
     return NULL;
   }
+
+  forwarder_resume();
+  reactor_resume();
 
   return NULL;
 }

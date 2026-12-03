@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/uio.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -44,6 +45,14 @@ int g_slave_fd =
     -1; /* Slave 模式下：与 Master 的连接 fd，Master 端不使用 */
 
 struct conn conn_list[CONNECTION_SIZE] = {0};
+
+/* 暂停屏障：同步线程在表关账前暂停主线程 */
+static int g_pause_event_fd = -1;
+static volatile int g_pause_request = 0;
+static volatile int g_pause_acked = 0;
+static volatile int g_paused = 0;
+static pthread_mutex_t g_pause_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_pause_cond = PTHREAD_COND_INITIALIZER;
 
 /* ========================================================================
  * 阻塞等待链表（FEAT-001 §5.3）
@@ -480,6 +489,8 @@ static int process_buffered(int fd) {
   if (conn->fd != fd) return -1;
 
   while (conn->state != CONN_BLOCKED && conn->rpos < conn->rlength) {
+    if (g_pause_request)
+      break;
     char *cmd = NULL;
     char *params[PARSE_MAX_PARAMS] = {0};
     int paramCnt = 0;
@@ -756,10 +767,91 @@ int init_server(unsigned short port) {
   return sockfd;
 }
 
+/* ==================== 暂停屏障（交接期） ==================== */
+
+static void pause_set_acked(int v) {
+  pthread_mutex_lock(&g_pause_mutex);
+  g_pause_acked = v;
+  pthread_cond_broadcast(&g_pause_cond);
+  pthread_mutex_unlock(&g_pause_mutex);
+}
+
+/* 恢复后补一次全连接 drain：ET 边沿在暂停期间被跳过，需要重新读 */
+static void reactor_resume_drain(void) {
+  for (int fd = 3; fd < CONNECTION_SIZE; fd++) {
+    if (fd == g_pause_event_fd)
+      continue;
+    conn_t *c = &conn_list[fd];
+    if (c->fd != fd)
+      continue;
+    /* master 侧的 slave fd 由 sync 线程读，reactor 不碰 */
+    if (c->is_slave && !g_config.enable_slave)
+      continue;
+    if (c->state == CONN_BLOCKED)
+      continue;
+    if (c->r_action.recv_callback)
+      c->r_action.recv_callback(fd);
+    if (conn_list[fd].fd != fd)
+      continue;
+    if (conn_list[fd].send_queue_cnt > 0 && conn_list[fd].send_callback)
+      conn_list[fd].send_callback(fd);
+  }
+}
+
+int reactor_pause(int timeout_ms) {
+  if (g_pause_event_fd < 0)
+    return -1;
+
+  pthread_mutex_lock(&g_pause_mutex);
+  g_pause_acked = 0;
+  g_pause_request = 1;
+
+  uint64_t one = 1;
+  ssize_t wr1 = write(g_pause_event_fd, &one, sizeof(one));
+  (void)wr1;
+
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  ts.tv_sec += timeout_ms / 1000;
+  ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+  if (ts.tv_nsec >= 1000000000L) {
+    ts.tv_sec++;
+    ts.tv_nsec -= 1000000000L;
+  }
+
+  int rc = 0;
+  while (!g_pause_acked) {
+    if (pthread_cond_timedwait(&g_pause_cond, &g_pause_mutex, &ts) ==
+        ETIMEDOUT) {
+      rc = -1;
+      g_pause_request = 0;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_pause_mutex);
+
+  ssize_t wr2 = write(g_pause_event_fd, &one, sizeof(one));
+  (void)wr2;
+  return rc;
+}
+
+void reactor_resume(void) {
+  if (g_pause_event_fd < 0)
+    return;
+  g_pause_request = 0;
+  uint64_t one = 1;
+  ssize_t wr3 = write(g_pause_event_fd, &one, sizeof(one));
+  (void)wr3;
+}
+
 int react_entrence(unsigned short port, kvs_handler hd) {
 
   tokenPoolInit();
   epfd = epoll_create(1);
+
+  g_pause_event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  if (g_pause_event_fd >= 0)
+    event_register(g_pause_event_fd, EPOLLIN);
 
   int i = 0;
 
@@ -786,16 +878,40 @@ int react_entrence(unsigned short port, kvs_handler hd) {
 
   while (1) { // mainloop
 
+    /* 暂停屏障：同步线程请求后，停在命令边界 */
+    if (g_pause_request && !g_paused) {
+      g_paused = 1;
+      pause_set_acked(1);
+    }
+    if (!g_pause_request && g_paused) {
+      g_paused = 0;
+      reactor_resume_drain();
+    }
+
     struct epoll_event events[32] = {0};
     /* 有阻塞等待者时按最近 deadline 唤醒，兜底 1000ms；否则永久等待 */
-    int timeout = blocked_wait_timeout();
+    int timeout = g_paused ? 1000 : blocked_wait_timeout();
     int nready = epoll_wait(epfd, events, 32, timeout);
 
     int i = 0;
     for (i = 0; i < nready; i++) {
 
       int connfd = events[i].data.fd;
+
+      if (connfd == g_pause_event_fd) {
+        uint64_t v;
+        while (read(g_pause_event_fd, &v, sizeof(v)) > 0) {
+        }
+        continue;
+      }
+
       if (connfd < 0 || connfd >= CONNECTION_SIZE) continue;
+
+      if (g_pause_request && !g_paused) {
+        g_paused = 1;
+        pause_set_acked(1);
+      }
+      if (g_paused) continue;
 
       conn_t *conn = &conn_list[connfd];
       if (conn->fd != connfd) continue; /* 同一轮内已关闭/复用 */
@@ -817,13 +933,15 @@ int react_entrence(unsigned short port, kvs_handler hd) {
       }
     }
 
-    /* 超时：给所有到期等待者回 *-1 */
-    blocked_expire();
+    if (!g_paused) {
+      /* 超时：给所有到期等待者回 *-1 */
+      blocked_expire();
 
-    /* push 唤醒：本轮结束时统一处理，避免在 push 路径内递归 */
-    if (g_ready_pending) {
-      g_ready_pending = 0;
-      service_blocked();
+      /* push 唤醒：本轮结束时统一处理，避免在 push 路径内递归 */
+      if (g_ready_pending) {
+        g_ready_pending = 0;
+        service_blocked();
+      }
     }
 
     /* 统一提交本轮的异步写，再回收完成事件（RDB 也走 io_uring） */
