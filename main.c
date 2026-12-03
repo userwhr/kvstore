@@ -3,6 +3,7 @@
 #include "kvs_persist.h"
 #include "kvstore.h"
 #include "master_service.h"
+#include "repl_backlog.h"
 #include "slave_manager.h"
 #include "slave_service.h"
 #include "traversal.h"
@@ -66,6 +67,11 @@ int main(int argc, char *argv[]) {
 
   if (load_config("./kvstore.conf") != 0) {
     exit(EXIT_FAILURE);
+  }
+
+  /* 复制 backlog：master 写成功后按 seq 追加，供全量同步后的增量补发使用 */
+  if (repl_backlog_init(REPL_DEFAULT_MAX_ENTRIES, REPL_DEFAULT_MAX_BYTES) != 0) {
+    fprintf(stderr, "[Main] repl backlog init failed\n");
   }
 
   /* 注册信号处理函数 */

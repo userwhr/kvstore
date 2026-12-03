@@ -4,6 +4,7 @@
 #include "kvs_persist.h"
 #include "config.h"
 #include "slave_manager.h"
+#include "repl_backlog.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -254,6 +255,25 @@ static void aof_write_rewritten(const char *cmd, const char *key) {
 }
 
 /*
+ * 把 BLPOP/BRPOP 的弹出效果以等价 LPOP/RPOP 追加到复制 backlog，
+ * 与 AOF 改写保持同一份命令，保证从节点复现的是实际执行效果。
+ */
+static void repl_append_rewritten(const char *cmd, const char *key) {
+  if (g_config.enable_slave || !cmd || !key)
+    return;
+
+  size_t clen = strlen(cmd), klen = strlen(key);
+  size_t cap = clen + klen + 64;
+  char *buf = (char *)malloc(cap);
+  if (!buf)
+    return;
+
+  int n = snprintf(buf, cap, "*2\r\n$%zu\r\n%s\r\n$%zu\r\n%s\r\n", clen, cmd, klen, key);
+  if (n > 0 && (size_t)n < cap)
+    repl_append(buf, (size_t)n);
+  free(buf);
+}
+/*
  * 唤醒等待者（事件循环末尾调用，避免在 push 路径里递归）。
  * 按阻塞先后（FIFO）遍历，每个连接的 key 按参数顺序检查。
  */
@@ -313,6 +333,7 @@ static void service_blocked(void) {
 
       /* BLPOP/BRPOP 写入 AOF 时改写为等价的 LPOP/RPOP（Redis 行为） */
       aof_write_rewritten(c->block_is_left ? "lpop" : "rpop", key);
+      repl_append_rewritten(c->block_is_left ? "lpop" : "rpop", key);
       free(val);
 
       conn_unblock(c);
@@ -524,6 +545,16 @@ static int process_buffered(int fd) {
     } else if (kvs_ret.aof_cmd && kvs_ret.aof_key) {
       /* 阻塞命令的弹出效果：改写为等价的 LPOP/RPOP 写日志 */
       aof_write_rewritten(kvs_ret.aof_cmd, kvs_ret.aof_key);
+    }
+
+    /* 复制 backlog：与 AOF 同源，只记录已提交的命令 */
+    if (!g_config.enable_slave) {
+      if (kvs_ret.need_aof || kvs_ret.need_repl) {
+        if (repl_append(msg, (size_t)msg_len) == 0)
+          fprintf(stderr, "[REPL] backlog append failed\r\n");
+      } else if (kvs_ret.aof_cmd && kvs_ret.aof_key) {
+        repl_append_rewritten(kvs_ret.aof_cmd, kvs_ret.aof_key);
+      }
     }
 
     if (kvs_ret.client_type == CLIENT_TYPE_SLAVE) {
