@@ -244,6 +244,82 @@ static int is_write_command(const char *buf, int len) {
   return 0;
 }
 
+/* ==================== HOLD/START：切换期暂存 ==================== */
+#define FORWARDER_PENDING_MAX (16u * 1024u * 1024u)
+static int forwarder_holding = 0;
+static char *forwarder_pending = NULL;
+static size_t forwarder_pending_len = 0;
+static size_t forwarder_pending_cap = 0;
+
+/* 扇出一条完整写命令给所有已注册 Slave */
+static void forwarder_fanout(const char *cmd, int len) {
+  int failed_slaves[FORWARDER_MAX_SLAVES];
+  int failed_count = 0;
+
+  for (int i = 0; i < FORWARDER_MAX_SLAVES; i++) {
+    if (forwarder_slaves[i] < 0)
+      continue;
+
+    int send_ret =
+        send(forwarder_slaves[i], cmd, len, MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (send_ret <= 0) {
+      if (send_ret < 0 && (errno == EPIPE || errno == ECONNRESET)) {
+        fprintf(stderr, "[Forwarder] Slave fd=%d connection lost\n",
+                forwarder_slaves[i]);
+        failed_slaves[failed_count++] = forwarder_slaves[i];
+      }
+      continue;
+    }
+
+    if (drain_one_slave(forwarder_slaves[i]) < 0)
+      failed_slaves[failed_count++] = forwarder_slaves[i];
+  }
+
+  for (int i = 0; i < failed_count; i++)
+    ebpf_forwarder_remove_slave(failed_slaves[i]);
+
+  g_forward_count++;
+}
+
+static void forwarder_pending_append(const char *cmd, int len) {
+  if (len <= 0)
+    return;
+  if (forwarder_pending_len + (size_t)len > FORWARDER_PENDING_MAX) {
+    fprintf(stderr, "[Forwarder] pending buffer full, drop command\n");
+    return;
+  }
+
+  size_t need = forwarder_pending_len + (size_t)len;
+  if (need > forwarder_pending_cap) {
+    size_t ncap = forwarder_pending_cap ? forwarder_pending_cap : 4096;
+    while (ncap < need)
+      ncap *= 2;
+    char *nb = (char *)realloc(forwarder_pending, ncap);
+    if (!nb) {
+      fprintf(stderr, "[Forwarder] pending realloc failed\n");
+      return;
+    }
+    forwarder_pending = nb;
+    forwarder_pending_cap = ncap;
+  }
+
+  memcpy(forwarder_pending + forwarder_pending_len, cmd, (size_t)len);
+  forwarder_pending_len = need;
+}
+
+static void forwarder_pending_flush(void) {
+  size_t off = 0;
+  while (off < forwarder_pending_len) {
+    int len = check_resp_complete(forwarder_pending + off,
+                                  (int)(forwarder_pending_len - off));
+    if (len <= 0)
+      break;
+    forwarder_fanout(forwarder_pending + off, len);
+    off += (size_t)len;
+  }
+  forwarder_pending_len = 0;
+}
+
 /*
  * 检查 RESP 缓冲区中是否有完整的命令
  * 返回完整命令的长度，0 表示不完整
@@ -338,44 +414,10 @@ void perf_event_handler(void *ctx, int cpu, void *data, __u32 data_size) {
       continue;
     }
 
-    /* 扇出转发写指令给所有 Slave */
-    int active_slaves = 0;
-    int failed_slaves[FORWARDER_MAX_SLAVES];
-    int failed_count = 0;
-
-    for (int i = 0; i < FORWARDER_MAX_SLAVES; i++) {
-      if (forwarder_slaves[i] < 0)
-        continue;
-
-      int send_ret = send(forwarder_slaves[i], resp_buf, cmd_len,
-                          MSG_NOSIGNAL | MSG_DONTWAIT);
-      if (send_ret <= 0) {
-        if (send_ret < 0 && (errno == EPIPE || errno == ECONNRESET)) {
-          fprintf(stderr, "[Forwarder] Slave fd=%d connection lost\n",
-                  forwarder_slaves[i]);
-          failed_slaves[failed_count++] = forwarder_slaves[i];
-        }
-        continue;
-      }
-
-      active_slaves++;
-
-      /* drain 该 slave 的接收缓冲区 */
-      if (drain_one_slave(forwarder_slaves[i]) < 0) {
-        failed_slaves[failed_count++] = forwarder_slaves[i];
-      }
-    }
-
-    /* 移除断连的 Slave */
-    for (int i = 0; i < failed_count; i++) {
-      ebpf_forwarder_remove_slave(failed_slaves[i]);
-    }
-
-    if (active_slaves == 0 && forwarder_slave_count == 0) {
-      /* 没有活跃的 Slave，跳过 */
-    }
-
-    g_forward_count++;
+    if (forwarder_holding)
+      forwarder_pending_append(resp_buf, cmd_len);
+    else
+      forwarder_fanout(resp_buf, cmd_len);
 
     // 滑动缓冲区：移除已处理的完整帧
     if (resp_buf_len > 0) {
@@ -564,36 +606,10 @@ static void flush_resp_buf(void) {
       continue;
     }
 
-    /* 扇出转发给所有 Slave */
-    int failed_slaves[FORWARDER_MAX_SLAVES];
-    int failed_count = 0;
-
-    for (int i = 0; i < FORWARDER_MAX_SLAVES; i++) {
-      if (forwarder_slaves[i] < 0)
-        continue;
-
-      int send_ret = send(forwarder_slaves[i], resp_buf, cmd_len,
-                          MSG_NOSIGNAL | MSG_DONTWAIT);
-      if (send_ret <= 0) {
-        if (send_ret < 0 && (errno == EPIPE || errno == ECONNRESET)) {
-          fprintf(stderr, "[Forwarder] Slave fd=%d connection lost (flush)\n",
-                  forwarder_slaves[i]);
-          failed_slaves[failed_count++] = forwarder_slaves[i];
-        }
-        continue;
-      }
-
-      if (drain_one_slave(forwarder_slaves[i]) < 0) {
-        failed_slaves[failed_count++] = forwarder_slaves[i];
-      }
-    }
-
-    /* 移除断连的 Slave */
-    for (int i = 0; i < failed_count; i++) {
-      ebpf_forwarder_remove_slave(failed_slaves[i]);
-    }
-
-    g_forward_count++;
+    if (forwarder_holding)
+      forwarder_pending_append(resp_buf, cmd_len);
+    else
+      forwarder_fanout(resp_buf, cmd_len);
 
     resp_buf_len -= cmd_len;
     if (resp_buf_len > 0)
@@ -664,6 +680,17 @@ static int handle_uds_message(int uds_fd) {
               recv_fd, ret);
       close(recv_fd);
     }
+  } else if (strncmp(buf, "HOLD", 4) == 0) {
+    forwarder_holding = 1;
+    forwarder_pending_len = 0;
+    resp_buf_len = 0; /* HOLD 前未发完的尾巴：要么已进表，要么在窄窗口里 */
+    send(uds_fd, "OK", 2, MSG_NOSIGNAL);
+  } else if (strncmp(buf, "START", 5) == 0) {
+    if (forwarder_holding) {
+      forwarder_holding = 0;
+      forwarder_pending_flush();
+    }
+    send(uds_fd, "OK", 2, MSG_NOSIGNAL);
   } else if (strncmp(buf, "QUIT", 4) == 0) {
     return -1;
   } else {
