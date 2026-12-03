@@ -12,6 +12,8 @@
 
 #include <pthread.h>
 
+#include "traversal.h"
+
 /* UDS fd（在 slave_manager.c 中定义） */
 extern int g_uds_fd;
 
@@ -31,7 +33,12 @@ int forwarder_send_add_slave(int fd);      // 通知 forwarder 添加 slave fd
 void forwarder_send_remove_slave(int fd);  // 通知 forwarder 移除 slave fd
 
 /* SYNC 同步 API */
-void slave_start_sync(int slave_fd);  // 启动 Slave 同步（RDMA 传输）
+/*
+ * 启动 Slave 同步（独立线程里通过 RDMA 发送内存快照）。
+ * 调用方把 snap 的引用转交给本函数：线程负责在发送结束后 put，
+ * 创建失败时由本函数 put。
+ */
+void slave_start_sync(int slave_fd, rdb_snapshot_t *snap);
 
 /* 信号处理 */
 void slave_manager_shutdown(void);  // 通知 forwarder 退出并等待
