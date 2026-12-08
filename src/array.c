@@ -71,6 +71,43 @@ static void _index_update(array_index_node_t **index, int size,
     node->idx = new_idx;
 }
 
+/*
+ * 索引扩容：桶数翻倍并 rehash 全部节点。
+ * 原实现固定 1024 个桶，10 万个 key 时平均链长接近 100，
+ * 每次 GET/SET 都退化成链表线性扫描，是随机 keyspace 下的主要瓶颈。
+ * 上限 2^22 个桶（约 1M key 时链长仍为常数级）。
+ */
+#define ARRAY_INDEX_MAX_SIZE (1 << 22)
+
+static int _index_resize(kvs_array_t *inst) {
+  if (!inst || !inst->index || inst->index_size <= 0)
+    return -1;
+  if (inst->index_size >= ARRAY_INDEX_MAX_SIZE)
+    return 0;
+
+  int new_size = inst->index_size * 2;
+  array_index_node_t **new_index =
+      (array_index_node_t **)calloc((size_t)new_size, sizeof(*new_index));
+  if (!new_index)
+    return -1;
+
+  for (int i = 0; i < inst->index_size; i++) {
+    array_index_node_t *node = inst->index[i];
+    while (node) {
+      array_index_node_t *next = node->next;
+      unsigned int h = _array_hash(node->key, new_size);
+      node->next = new_index[h];
+      new_index[h] = node;
+      node = next;
+    }
+  }
+
+  free(inst->index);
+  inst->index = new_index;
+  inst->index_size = new_size;
+  return 0;
+}
+
 // 内部扩容函数
 static int array_expand(kvs_array_t *inst) {
   if (!inst || inst->capacity == 0)
@@ -181,6 +218,11 @@ int array_set(kvs_array_t *inst, char *key, char *value) {
   _index_add(inst->index, inst->index_size, kcopy, inst->total);
 
   inst->total++;
+
+  /* 负载因子超过 0.75 时翻倍扩容，保证 _index_find 平均 O(1) */
+  if ((long long)(inst->total + 1) * 4 > (long long)inst->index_size * 3)
+    _index_resize(inst);
+
   return 0;
 }
 
