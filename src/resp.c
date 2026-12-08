@@ -164,15 +164,7 @@ static int parseInlineCommand(const char *buf, int bufLen, char **outCmd,
   return consumed;
 }
 
-/* ==========================================================================
- * 批量解析器（IO 线程安全）
- *
- * 与上面的 parseRespKvOnePass 语义保持一致，但有四个区别：
- *   1. 不碰全局 token 池，token 连续拷贝进调用方提供的 arena，解析期间零 malloc；
- *   2. 一次调用解析整个缓冲区里的多条完整命令，结果写进定长 cmds/toks 数组；
- *   3. 不做命令名哈希匹配（执行阶段本来就要做一次），省掉一次 O(1) 查找；
- *   4. 所有读取都有边界检查，任意截断输入都不会越界。
- * ========================================================================== */
+/* 批量解析器：token 写入调用方 arena，零 malloc，可多线程并发 */
 
 void respBatchInit(resp_batch_t *b, resp_cmd_t *cmds, int max_cmds, char **toks,
                    int max_toks, char *arena, int arena_cap) {
@@ -231,10 +223,7 @@ static void skipCrlfBounded(const char **pp, const char *end) {
   *pp = p;
 }
 
-/*
- * 解析一条 multibulk 命令。成功时 *pp 前移并返回 RESP_PARSE_OK；
- * 失败时不修改 *pp，返回 RESP_PARSE_INCOMPLETE / _BUDGET / _PROTO。
- */
+/* 解析一条 multibulk；失败返回 INCOMPLETE/_BUDGET/_PROTO */
 static int parseMultibulkOne(const char **pp, const char *end, resp_batch_t *b,
                              int *out_argc, int *out_flags,
                              int *out_consumed) {

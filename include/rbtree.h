@@ -58,69 +58,30 @@ void *kvs_malloc(size_t size);
 void kvs_free(void *ptr);
 
 /************************ 红黑树核心操作接口 ************************/
-/**
- * @brief 创建红黑树（默认字符键比较）
- * @param inst 红黑树实例指针（需提前分配内存）
- * @return 错误码：KVS_RBTREE_SUCCESS/失败码
- */
+/* 创建红黑树（字符串键）；返回 KVS_RBTREE_* 错误码 */
 KvsRbtreeErrCode rbtree_create(kvs_rbtree_t *inst);
 
-/**
- * @brief 销毁红黑树（释放所有节点+内存）
- * @param inst 红黑树实例指针
- */
+/* 销毁红黑树，释放所有节点 */
 void rbtree_destroy(kvs_rbtree_t *inst);
 
-/**
- * @brief 设置键值对（存在则覆盖）
- * @param inst 红黑树实例
- * @param key 键（字符串）
- * @param value 值（字符串）
- * @return 错误码：KVS_RBTREE_SUCCESS/失败码
- */
+/* 设置键值（存在则覆盖）；返回 KVS_RBTREE_* 错误码 */
 KvsRbtreeErrCode rbtree_set(kvs_rbtree_t *inst, const char *key,
                                 const char *value);
 
-/**
- * @brief 获取键对应的值（返回值需调用kvs_free释放）
- * @param inst 红黑树实例
- * @param key 键（字符串）
- * @return 成功返回值的拷贝，失败返回NULL
- */
+/* 获取键对应的值（拷贝，调用方 free）；失败返回 NULL */
 char *rbtree_get(kvs_rbtree_t *inst, const char *key);
 
-/**
- * @brief 删除指定键值对
- * @param inst 红黑树实例
- * @param key 键（字符串）
- * @return 错误码：KVS_RBTREE_SUCCESS/KEY_NOT_EXIST/无效参数
- */
+/* 删除键值对；返回 KVS_RBTREE_* 错误码 */
 KvsRbtreeErrCode rbtree_del(kvs_rbtree_t *inst, const char *key);
 
-/**
- * @brief 修改指定键的值
- * @param inst 红黑树实例
- * @param key 键（字符串）
- * @param new_value 新值（字符串）
- * @return 错误码：KVS_RBTREE_SUCCESS/KEY_NOT_EXIST/内存失败/无效参数
- */
+/* 修改已有键的值；返回 KVS_RBTREE_* 错误码 */
 KvsRbtreeErrCode rbtree_mod(kvs_rbtree_t *inst, const char *key,
                                 const char *new_value);
 
-/**
- * @brief 检查键是否存在
- * @param inst 红黑树实例
- * @param key 键（字符串）
- * @return 0-存在，1-不存在，-1-参数错误
- */
+/* 检查键是否存在；0 存在，1 不存在，-1 参数错误 */
 int rbtree_exist(kvs_rbtree_t *inst, const char *key);
 
-/**
- * @brief 中序遍历红黑树（回调方式）
- * @param inst 红黑树实例
- * @param callback 遍历回调函数
- * @param user_data 传递给回调的用户数据
- */
+/* 中序遍历，对每个节点调用 callback */
 void rbtree_traverse(kvs_rbtree_t *inst, KvsRbtreeTraverseFunc callback,
                          void *user_data);
 

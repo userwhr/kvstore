@@ -72,10 +72,7 @@ int ebpf_inc_sync_func(struct xdp_md *ctx) {
   if ((void *)(tcp + 1) > data_end)
     return XDP_PASS;
 
-  // ==============================================
-  // 【过滤TCP握手/空包】
-  // 读取 TCP 头第 13 字节（flags 字段）
-  // ==============================================
+  // 过滤 TCP 握手/空包：读取 TCP 头第 13 字节（flags）
   __u8 *tcp_flags_ptr = (__u8 *)tcp + 13;
   if ((void *)(tcp_flags_ptr + 1) > data_end)
     return XDP_PASS;

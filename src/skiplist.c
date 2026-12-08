@@ -228,11 +228,7 @@ int skiplist_del(kvs_skiplist_t *inst, char *key) {
   return 0;
 }
 
-// 6. 修改键对应的值（对应kvs_rbtree_mod）
-// 返回值：
-// -1：参数错误（inst/key/value为空，或key是空字符串）
-//  1：要修改的key不存在（新增自定义错误码，区分两种失败场景）
-//  0：修改成功（仅更新已有key的value，不新增）
+// 修改键值：-1 参数错误，1 key 不存在，0 成功
 int skiplist_mod(kvs_skiplist_t *inst, char *key, char *value) {
   // 1. 前置参数校验：参数非法返回-1
   if (!inst || !key || strlen(key) == 0 || !value)

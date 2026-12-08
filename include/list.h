@@ -1,15 +1,4 @@
-/*
- * ============================================================================
- * List 数据结构（双向链表 + 独立哈希索引）
- *
- * 设计要点（对应 FEAT-001 §4）：
- *   - 每个 key 对应一条 kvs_list_t（head/tail/len），LPUSH/RPUSH/LPOP/RPOP O(1)；
- *   - key -> kvs_list_t 通过独立桶表索引，O(1) 查找，桶数按负载因子翻倍；
- *   - 与 array/rbtree/hash/skiplist 并列的独立命名空间（不受其它类型影响）；
- *   - 列表变空后立即释放 kvs_list_t 并从索引中删除（不泄漏空列表）；
- *   - value 以 [len, bytes] 保存，二进制安全（内部始终带长度使用）。
- * ============================================================================
- */
+/* List：双向链表 + 独立哈希索引，O(1) 头尾操作，空列表自动释放 */
 #ifndef _KVS_LIST_H
 #define _KVS_LIST_H
 
@@ -57,21 +46,11 @@ int list_store_init(kvs_list_store_t *s, int buckets);
 void list_store_destroy(kvs_list_store_t *s);
 
 /* ============================ 元素操作 ============================ */
-/*
- * 头部/尾部插入一个元素（key 不存在时自动创建列表）。
- * left != 0: 头插（LPUSH），left == 0: 尾插（RPUSH）。
- * vlen 为 val 的字节数（二进制安全）。
- * out_len 非 NULL 时返回插入后的列表长度。
- * 返回 0 成功，-1 内存分配失败/参数非法。
- */
+/* 头/尾插入元素（key 不存在时创建列表）；返回 0 成功，-1 失败 */
 int list_push(kvs_list_store_t *s, const char *key, const char *val, size_t vlen,
               int left, uint64_t *out_len);
 
-/*
- * 头部/尾部弹出一个元素。返回 malloc 出来的 value（len + 1，已补 '\0'），
- * 由调用方 free；key 不存在或列表为空返回 NULL。
- * 弹出后列表为空时自动删除 key 并释放 kvs_list_t。
- */
+/* 头/尾弹出元素，返回 malloc 的 value（调用方 free）；空列表返回 NULL */
 char *list_pop(kvs_list_store_t *s, const char *key, int left, size_t *out_len);
 
 /* LLEN：key 不存在时 *out = 0，返回 0；参数非法返回 -1 */
@@ -83,11 +62,7 @@ int list_exists_nonempty(kvs_list_store_t *s, const char *key);
 /* 返回值供 LRANGE 一次遍历的元素访问回调；返回非 0 提前终止 */
 typedef int (*list_visit_fn)(const char *value, size_t len, void *ctx);
 
-/*
- * LRANGE：start/stop 已按 Redis 语义做了负索引归一与裁剪的工作在内部完成。
- * 若归一后区间为空则不调用回调并返回 0。
- * 返回实际访问的元素个数。
- */
+/* LRANGE：内部完成负索引归一与裁剪，返回实际访问的元素个数 */
 int list_range(kvs_list_store_t *s, const char *key, long long start,
                long long stop, list_visit_fn fn, void *ctx);
 

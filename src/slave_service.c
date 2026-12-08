@@ -1,21 +1,4 @@
-/*
- * ============================================================================
- * Slave 端启动服务
- *
- * 完整流程：
- *   1. 通过 TCP 连接 Master，发送 SYNC 命令
- *   2. 通过 RDMA 接收全量数据到内存缓冲区
- *   3. 加载数据到 KV 存储
- *   4. 发 RESTORE_DONE，等待并应用增量同步表（同一 TCP 连接）
- *   5. 发 TABLE_DONE，把 SYNC 连接保存为 g_slave_fd
- *   6. 启动 Reactor，处理后续实时增量
- *
- * 关键设计：
- *   - 全量同步和增量补发复用同一条 TCP 连接，TCP 保序；
- *   - slave 在启动 Reactor 之前同步读完同步表，所以实时增量一定排在表后面；
- *   - 表应用通过 AOF 命令解析器完成（与 AOF 回放同源）。
- * ============================================================================
- */
+/* Slave 端启动：SYNC → RDMA 全量 → 应用同步表 → 启动 Reactor */
 #include "slave_service.h"
 #include "config.h"
 #include "kvs_persist.h"
@@ -123,10 +106,7 @@ int start_slave(void) {
   rdma_data = NULL;
 
   /* ========== 第6步：同步表握手（同一条 TCP 连接） ========== */
-  /*
-   * 先转非阻塞：repl_send_all/repl_recv_all 内部用 poll 做超时，
-   * 避免从节点半路消失时永久阻塞。
-   */
+  /* 转非阻塞：repl_send_all/recv_all 内部用 poll 做超时 */
   int flags = fcntl(sockfd, F_GETFL, 0);
   if (flags >= 0)
     fcntl(sockfd, F_SETFL, flags | O_NONBLOCK);

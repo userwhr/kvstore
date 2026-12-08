@@ -27,11 +27,7 @@
 #define CONNECTION_SIZE 1024
 #define MAX_PORTS 1
 
-/*
- * 单条命令响应预留的最小空间：小于此值先 flush 再解析，避免大响应写爆 wbuffer。
- * 取 4KB：保证 COMMAND 表（约 2.1KB）与 GET/LRANGE 的中等响应有足够空间；
- * 超过的部分由各命令的 resp_cap 保护逻辑返回错误，绝不越界写。
- */
+/* 单条命令响应预留空间：< 4KB 先 flush 再解析，防止写爆 wbuffer */
 #define RESP_MIN_RESERVE 4096
 
 extern file_content_t *kvs_log;
@@ -47,17 +43,7 @@ int g_slave_fd =
 
 struct conn conn_list[CONNECTION_SIZE] = {0};
 
-/* ========================================================================
- * IO 线程池（FEAT-002）
- *
- * 分工：
- *   IO 线程（含主线程）：recv() 把数据从内核搬到用户态 + 批量解析 RESP
- *   主线程：解析结果串行执行 → 修改全局数据结构、写 AOF/backlog、入发送队列
- *
- * 每个 IO 线程持有自己的一份解析内存（命令描述、token 指针、token 字节区），
- * 一轮内多个连接的结果都追加在里面，屏障之后由主线程统一执行，执行完才能
- * 重置。因此热路径上没有任何 malloc，也没有锁：连接在一轮内只属于一个线程。
- * ====================================================================== */
+/* IO 线程池：IO 线程并行 recv+解析，主线程串行执行 */
 #define IO_MAX_THREADS 8
 
 typedef struct {
@@ -85,10 +71,7 @@ static volatile int g_paused = 0;
 static pthread_mutex_t g_pause_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_pause_cond = PTHREAD_COND_INITIALIZER;
 
-/* ========================================================================
- * 阻塞等待链表（FEAT-001 §5.3）
- * 单线程 reactor 内无需加锁：FIFO 头插尾取，保证先阻塞者先被服务
- * ====================================================================== */
+/* 阻塞等待链表（FIFO，单线程内无需加锁） */
 static conn_t *g_blocked_head = NULL;
 static conn_t *g_blocked_tail = NULL;
 /* 本轮是否有 push 发生，需要在事件循环末尾唤醒等待者 */
@@ -154,11 +137,7 @@ static void conn_block_detach(conn_t *c) {
   c->state = CONN_IDLE;
 }
 
-/*
- * 更新连接的 epoll 关注事件：
- *   - 正常态：EPOLLIN（有响应待发时加 EPOLLOUT）
- *   - 阻塞态：额外关注 EPOLLRDHUP，用于及时感知断开
- */
+/* 更新 epoll 关注事件：常驻 EPOLLIN，有待发数据时加 EPOLLOUT */
 static void conn_update_events(int fd) {
   if (fd < 0 || fd >= CONNECTION_SIZE) return;
   conn_t *c = &conn_list[fd];
@@ -192,10 +171,7 @@ static void conn_unblock(conn_t *c) {
   conn_update_events(fd);
 }
 
-/*
- * 把连接挂起为阻塞态（由 kvs_filter_protocol 的 BLPOP/BRPOP 分支调用）。
- * keys 会在内部拷贝，调用方无需保留。
- */
+/* 把连接挂起为阻塞态（BLPOP/BRPOP 调用）；keys 会内部拷贝 */
 int conn_block_on_keys(int fd, char *const keys[], int key_cnt, int is_left,
                        int64_t timeout_ms) {
   if (fd < 0 || fd >= CONNECTION_SIZE) return -1;
@@ -277,10 +253,7 @@ static void blocked_expire(void) {
   }
 }
 
-/*
- * 把一条“改写后”的写命令写入 AOF（BLPOP/BRPOP 不能原样回放，会阻塞）。
- * 形如：*2\r\n$4\r\nLPOP\r\n$<klen>\r\n<key>\r\n
- */
+/* 把 BLPOP/BRPOP 的弹出效果改写为 LPOP/RPOP 写入 AOF */
 static void aof_write_rewritten(const char *cmd, const char *key) {
   if (g_config.enable_incremental_persist != 1) return;
   if (!Icr_log || Icr_log->file_fd < 0 || !cmd || !key) return;
@@ -300,10 +273,7 @@ static void aof_write_rewritten(const char *cmd, const char *key) {
     free(buf);
 }
 
-/*
- * 把 BLPOP/BRPOP 的弹出效果以等价 LPOP/RPOP 追加到复制 backlog，
- * 与 AOF 改写保持同一份命令，保证从节点复现的是实际执行效果。
- */
+/* 把同样的改写命令追加到复制 backlog */
 static void repl_append_rewritten(const char *cmd, const char *key) {
   if (g_config.enable_slave || !cmd || !key)
     return;
@@ -319,10 +289,7 @@ static void repl_append_rewritten(const char *cmd, const char *key) {
     repl_append(buf, (size_t)n);
   free(buf);
 }
-/*
- * 唤醒等待者（事件循环末尾调用，避免在 push 路径里递归）。
- * 按阻塞先后（FIFO）遍历，每个连接的 key 按参数顺序检查。
- */
+/* 唤醒等待者：事件循环末尾按 FIFO 调用，避免在 push 路径递归 */
 static void service_blocked(void) {
   if (!global_list) return;
 
@@ -560,11 +527,7 @@ static void execute_one_cmd(conn_t *conn, int fd, char *tokens[], int argc,
   conn_queue_push(conn, curr_off, curr_len);
 }
 
-/*
- * 执行一个连接本轮解析出的所有命令（只在主线程调用）。
- * 执行途中连接可能挂起（BLPOP）或发送缓冲区不足，此时剩下的已解析命令
- * 直接丢弃：rpos 没有推进，下一轮会重新解析，语义不受影响。
- */
+/* 执行一个连接本轮解析出的命令（仅主线程）；中途挂起/缓冲不足就丢弃剩余 */
 static void execute_parsed(int fd) {
   conn_t *conn = &conn_list[fd];
   if (conn->fd != fd || !conn->pres.valid) return;
@@ -612,10 +575,7 @@ static void execute_parsed(int fd) {
   }
 }
 
-/*
- * 解析连接接收缓冲区里的完整命令（IO 线程 / 主线程均可调用）。
- * 结果追加进本线程的 g_io_ctx[wid]，一轮内的多个连接互不覆盖。
- */
+/* 解析连接缓冲区里的完整命令，结果追加进本线程的 g_io_ctx[wid] */
 static void conn_parse_phase(conn_t *conn, int wid) {
   conn->pres.valid = 0;
   conn->pres.defer = 0;
@@ -708,10 +668,7 @@ static void io_round_read(void *arg, int wid) {
   }
 }
 
-/*
- * 单线程路径：解析并执行完缓冲区里的命令。
- * 用于 IO_THREADS=1、reactor_resume_drain、send_cb 里的续处理等场景。
- */
+/* 单线程路径：解析并执行完缓冲区里的命令 */
 static int process_buffered(int fd) {
   conn_t *conn = &conn_list[fd];
   if (conn->fd != fd) return -1;
@@ -778,11 +735,7 @@ int recv_cb(int fd) {
     }
     conn->rlength += ret;
 
-    /*
-     * 阻塞期间只收不解析：
-     *  - 未解析的数据留在缓冲区，解除阻塞后由 process_buffered 继续处理；
-     *  - 依然会读到 EOF，从而及时清理断开的等待者。
-     */
+    /* 阻塞期间只收不解析，数据留给解除阻塞后的 process_buffered */
     if (conn->state == CONN_BLOCKED) continue;
 
     if (process_buffered(fd) != 0) return 0;
@@ -842,11 +795,7 @@ int send_cb(int fd) {
     return 0;
   }
 
-  /*
-   * Master 上 +OK 发完后，不再读取该 Slave 连接：
-   * 增量由 forwarder 直接写 socket；Reactor 只保留断连通知，
-   * 用于在 Slave 断开时回收 fd（写使用的是另一份 SCM_RIGHTS 引用）。
-   */
+  /* 已交给 forwarder 的 Slave 连接不再读，只保留 RDHUP 清理 */
   if (!g_config.enable_slave && conn->is_slave) {
     set_event(fd, EPOLLRDHUP, 0);
     /* FIN 可能早于本次注册到达（ET 不会补发边沿），补一次探测 */
@@ -863,10 +812,7 @@ int send_cb(int fd) {
     return 0;
   }
 
-  /*
-   * 队列已清空。若之前因为发送队列满而暂停解析（ET 模式下不会再有
-   * EPOLLIN 边沿），这里继续处理已到达的数据，然后再尝试读取 socket。
-   */
+  /* 队列已清空：继续处理之前因队列满而暂停解析的数据 */
   for (int guard = 0; guard < 4; guard++) {
     if (conn->send_queue_cnt > 0) break;
     if (conn->rpos >= conn->rlength) break;

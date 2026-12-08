@@ -34,11 +34,7 @@ kvs_hash_t *global_hash = NULL;
 kvs_skiplist_t *global_skiplist = NULL;
 kvs_list_store_t *global_list = NULL; // List 独立命名空间（FEAT-001）
 
-/* ==========================================================================
- * 有界 RESP 响应写入器
- * 处理器拿不到 conn_t，只能拿到 (response, resp_cap)；list 命令可能返回
- * 任意多的元素，必须保证绝不写越 wbuffer。
- * ========================================================================== */
+/* 有界 RESP 响应写入器：保证大响应绝不写越 wbuffer */
 typedef struct {
   char *buf;
   int len;
@@ -207,13 +203,7 @@ static int cmdIsWrite(int cmd) {
           cmd == KVS_CMD_BLPOP || cmd == KVS_CMD_BRPOP ||
           cmd == SAVE || cmd == FLUSHALL);
 }
-/* ==========================================================================
- * COMMAND 元数据（与 include/kvstore.h 里的 KVS_CMD_* 枚举严格同序）
- *
- * redis-cli 8.x 交互模式启动时会先发 `COMMAND DOCS` 来构建命令提示表；
- * 旧实现忽略子命令、统一返回 6 字段命令表，redis-cli 解析时直接断言崩溃。
- * 这里按 Redis 7/8 的 10 字段 COMMAND 格式和 RESP2 的 DOCS 格式补齐。
- * ========================================================================== */
+/* COMMAND 元数据：与 KVS_CMD_* 同序，供 COMMAND 子命令使用 */
 typedef struct {
   int arity;
   const char *flags; /* write / readonly */
@@ -1027,10 +1017,7 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       break;
     }
 
-    /*
-     * 构建内存快照：遍历期间 Reactor 不会执行任何写命令，
-     * 所以这份镜像就是同步起点。
-     */
+    /* 构建内存快照：遍历期间不执行写命令，镜像即同步起点 */
     rdb_snapshot_t *snap = rdb_snapshot_build();
     if (!snap) {
       forwarder_cancel_slot();
@@ -1045,10 +1032,7 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
                 "[SYNC] persist snapshot failed, continue with memory copy\n");
     }
 
-    /*
-     * 快照对应的 seq：遍历期间没有写执行，所以 build 之后读到的
-     * current_seq 就是快照包含的最后一条；同步表从 base_seq+1 开始。
-     */
+    /* 快照最后一个 seq；同步表从 base_seq+1 开始 */
     uint64_t base_seq = repl_current_seq();
 
     /* 先起 RDMA 线程；失败则释放预约并回错误，不发送 +OK */
@@ -1173,9 +1157,7 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
     break;
   }
 
-  // 兜底：任何分支都不允许返回空响应。
-  // 空响应会让 reactor 入队一个 0 字节的 send 项，客户端收不到任何字节、一直阻塞。
-  // 例外：BLPOP/BRPOP 已挂起为阻塞态（no_reply），此时本来就不能回包。
+  // 兜底：除 no_reply 外不允许空响应，否则客户端会一直等
   if (response[0] == '\0' && !result.no_reply) {
     length = sprintf(response, "-ERR empty response\r\n");
   }

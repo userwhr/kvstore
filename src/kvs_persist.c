@@ -53,12 +53,7 @@ const char *file_command[] = {"set",  "del",   "mod",   "rset",
                               "hmod", "skset", "skdel", "skmod",
                               "lpush", "rpush", "lpop",  "rpop",
                               "flushall"};
-/**
- * @brief 初始化：仅打开文件 + 保存基础信息（只open一次）
- * @param filename 文件名
- * @param fc 待初始化的结构体
- * @return 0成功 -1失败
- */
+/* 打开文件并初始化结构体；返回 0 成功，-1 失败 */
 int fcInit(const char *filename, file_content_t *fc) {
   // 1. 先判空！！！
   if (fc == NULL || filename == NULL) {
@@ -105,11 +100,7 @@ int fcInit(const char *filename, file_content_t *fc) {
   return 0;
 }
 
-/**
- * @brief 映射文件：直接复用fc中已打开的fd，不重新open！！！
- * @param fc 已完成fcInit的结构体
- * @return 0成功 -1失败
- */
+/* mmap 文件到内存（复用已打开的 fd）；返回 0 成功，-1 失败 */
 int map_file_to_struct(file_content_t *fc) {
   // 1. 合法性校验
   if (fc == NULL || fc->file_fd == -1) {
@@ -143,12 +134,7 @@ int map_file_to_struct(file_content_t *fc) {
 
   return 0;
 }
-/**
- * @brief mmap文件恢复指令执行（仅执行SET/DEL/MOD，无回包、无持久化）
- * @param tokens 解析后的指令参数（tokens[0]=命令, tokens[1]=key,
- * tokens[2]=value）
- * @return 0 执行完成
- */
+/* 执行从 mmap 恢复的 SET/DEL/MOD（无回包、不写持久化） */
 static int mmapProtocal(char *tokens[], int token_cnt) {
   // 安全校验
   if (tokens == NULL || tokens[0] == NULL || token_cnt < 1) {
@@ -290,11 +276,7 @@ void free_file_content(file_content_t *fc) {
   printf("✅ 资源释放完成\n");
 }
 
-/**
- * @brief 从mmap映射的文件中读取所有resp指令(set/del/mod)并执行
- * @param fc 已mmap映射完成的文件结构体
- * @return 0成功，-1失败
- */
+/* 读取 mmap 中的 RESP 命令并逐条执行；返回 0 成功，-1 失败 */
 int AOF_commands_from_mmap(file_content_t *fc) {
   // 空文件直接返回
   if (fc->file_size == 0 || fc->file_data == NULL) {
