@@ -88,18 +88,19 @@ static void rbtree_collect_callback(const void *key, const void *value,
   // 扩容：失败直接退出，不继续执行
   if (collector->index >= collector->capacity) {
     int new_cap = collector->capacity * 2;
-    char **new_keys = (char **)malloc(sizeof(char *) * new_cap);
-    char **new_values = (char **)malloc(sizeof(char *) * new_cap);
-    if (!new_keys || !new_values) {
-      free(new_keys);
-      free(new_values);
+
+    /* 两个数组各自 realloc；任一失败时保留旧指针、capacity 不推进，
+     * 已扩大的那个数组只是多占一点内存，不影响正确性 */
+    char **new_keys =
+        (char **)realloc(collector->keys, sizeof(char *) * new_cap);
+    if (!new_keys)
       return;
-    }
-    memcpy(new_keys, collector->keys, sizeof(char *) * collector->capacity);
-    memcpy(new_values, collector->values, sizeof(char *) * collector->capacity);
-    free(collector->keys);
-    free(collector->values);
     collector->keys = new_keys;
+
+    char **new_values =
+        (char **)realloc(collector->values, sizeof(char *) * new_cap);
+    if (!new_values)
+      return;
     collector->values = new_values;
     collector->capacity = new_cap;
   }
@@ -142,16 +143,19 @@ KvInf_t *traverse_rbtree(void) {
   inf->key = collector.keys;
   inf->value = collector.values;
 
-  // 安全收缩内存
+  // 安全收缩内存：realloc 失败时保留原数组，容量偏大不影响正确性
   if (collector.index > 0 && collector.capacity > collector.index) {
-    char **new_keys = (char **)malloc(sizeof(char *) * collector.index);
-    char **new_values = (char **)malloc(sizeof(char *) * collector.index);
-    if (new_keys && new_values) {
-      memcpy(new_keys, collector.keys, sizeof(char *) * collector.index);
-      memcpy(new_values, collector.values, sizeof(char *) * collector.index);
-      free(collector.keys);
-      free(collector.values);
+    char **new_keys =
+        (char **)realloc(collector.keys, sizeof(char *) * collector.index);
+    if (new_keys) {
+      collector.keys = new_keys;
       inf->key = new_keys;
+    }
+
+    char **new_values =
+        (char **)realloc(collector.values, sizeof(char *) * collector.index);
+    if (new_values) {
+      collector.values = new_values;
       inf->value = new_values;
     }
   }
