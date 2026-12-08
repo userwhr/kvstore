@@ -269,8 +269,12 @@ static void aof_write_rewritten(const char *cmd, const char *key) {
     return;
   }
   if (uringAsyncWrite(Icr_log->file_fd, buf, (size_t)n, 0, writeCallback, buf) <
-      0)
+      0) {
     free(buf);
+  } else {
+    /* WAL：弹出效果也要先提交到 AOF，再继续后续命令 */
+    uringFlush();
+  }
 }
 
 /* 把同样的改写命令追加到复制 backlog */
@@ -487,6 +491,11 @@ static void conn_make_room(conn_t *conn) {
 /* 执行一条已解析命令：业务处理 + AOF/backlog + 响应入队 */
 static void execute_one_cmd(conn_t *conn, int fd, char *tokens[], int argc,
                             char *msg, int msg_len, int curr_off, int cap) {
+  /* WAL：先写 AOF 并提交，再修改存储引擎；写成功则执行阶段不再重复写 */
+  int aof_prelogged = 0;
+  if (g_config.enable_incremental_persist == 1)
+    aof_prelogged = kvs_aof_prelog(tokens, argc, msg, msg_len);
+
   kvs_result_t kvs_ret;
   kvs_ret = kvs_filter_protocol(fd, tokens, msg, argc, conn->wbuffer + curr_off,
                                 cap);
@@ -495,13 +504,15 @@ static void execute_one_cmd(conn_t *conn, int fd, char *tokens[], int argc,
   if (kvs_ret.list_pushed) g_ready_pending = 1;
 
   if (kvs_ret.need_aof && g_config.enable_incremental_persist == 1) {
-    char *async_buf = (char *)malloc(msg_len + 1);
-    if (async_buf) {
-      memcpy(async_buf, msg, msg_len);
-      async_buf[msg_len] = '\0';
-      if (uringAsyncWrite(Icr_log->file_fd, async_buf, msg_len, 0,
-                          writeCallback, async_buf) < 0)
-        free(async_buf);
+    if (!aof_prelogged) { /* 预写失败时的兜底：仍按旧路径写一次 */
+      char *async_buf = (char *)malloc(msg_len + 1);
+      if (async_buf) {
+        memcpy(async_buf, msg, msg_len);
+        async_buf[msg_len] = '\0';
+        if (uringAsyncWrite(Icr_log->file_fd, async_buf, msg_len, 0,
+                            writeCallback, async_buf) < 0)
+          free(async_buf);
+      }
     }
   } else if (kvs_ret.aof_cmd && kvs_ret.aof_key) {
     /* 阻塞命令的弹出效果：改写为等价的 LPOP/RPOP 写日志 */
