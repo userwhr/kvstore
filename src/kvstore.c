@@ -207,6 +207,95 @@ static int cmdIsWrite(int cmd) {
           cmd == KVS_CMD_BLPOP || cmd == KVS_CMD_BRPOP ||
           cmd == SAVE || cmd == FLUSHALL);
 }
+/* ==========================================================================
+ * COMMAND 元数据（与 include/kvstore.h 里的 KVS_CMD_* 枚举严格同序）
+ *
+ * redis-cli 8.x 交互模式启动时会先发 `COMMAND DOCS` 来构建命令提示表；
+ * 旧实现忽略子命令、统一返回 6 字段命令表，redis-cli 解析时直接断言崩溃。
+ * 这里按 Redis 7/8 的 10 字段 COMMAND 格式和 RESP2 的 DOCS 格式补齐。
+ * ========================================================================== */
+typedef struct {
+  int arity;
+  const char *flags; /* write / readonly */
+  int first_key;
+  int last_key;
+  int step;
+  const char *group;
+  const char *summary;
+} kvs_cmd_meta_t;
+
+static const kvs_cmd_meta_t g_cmd_meta[] = {
+    /* KVS_CMD_SET      */ {3, "write", 1, 1, 1, "string", "Sets the string value of a key."},
+    /* KVS_CMD_GET      */ {2, "readonly", 1, 1, 1, "string", "Returns the string value of a key."},
+    /* KVS_CMD_DEL      */ {-2, "write", 1, -1, 1, "generic", "Deletes a key."},
+    /* KVS_CMD_MOD      */ {3, "write", 1, 1, 1, "string", "Modifies the value of an existing key."},
+    /* KVS_CMD_EXIST    */ {2, "readonly", 1, 1, 1, "generic", "Determines whether a key exists."},
+    /* KVS_CMD_RSET     */ {3, "write", 1, 1, 1, "generic", "Sets a key in the red-black tree store."},
+    /* KVS_CMD_RGET     */ {2, "readonly", 1, 1, 1, "generic", "Returns a value from the red-black tree store."},
+    /* KVS_CMD_RDEL     */ {2, "write", 1, 1, 1, "generic", "Deletes a key from the red-black tree store."},
+    /* KVS_CMD_RMOD     */ {3, "write", 1, 1, 1, "generic", "Modifies a value in the red-black tree store."},
+    /* KVS_CMD_REXIST   */ {2, "readonly", 1, 1, 1, "generic", "Checks whether a key exists in the red-black tree store."},
+    /* KVS_CMD_HSET     */ {3, "write", 1, 1, 1, "hash", "Sets a field in a hash."},
+    /* KVS_CMD_HGET     */ {2, "readonly", 1, 1, 1, "hash", "Returns the value of a field in a hash."},
+    /* KVS_CMD_HDEL     */ {2, "write", 1, 1, 1, "hash", "Deletes a field from a hash."},
+    /* KVS_CMD_HMOD     */ {3, "write", 1, 1, 1, "hash", "Modifies the value of a field in a hash."},
+    /* KVS_CMD_HEXIST   */ {2, "readonly", 1, 1, 1, "hash", "Checks whether a field exists in a hash."},
+    /* KVS_CMD_SKSET    */ {3, "write", 1, 1, 1, "generic", "Sets a key in the skiplist store."},
+    /* KVS_CMD_SKGET    */ {2, "readonly", 1, 1, 1, "generic", "Returns a value from the skiplist store."},
+    /* KVS_CMD_SKDEL    */ {2, "write", 1, 1, 1, "generic", "Deletes a key from the skiplist store."},
+    /* KVS_CMD_SKMOD    */ {3, "write", 1, 1, 1, "generic", "Modifies a value in the skiplist store."},
+    /* KVS_CMD_SKEXIST  */ {2, "readonly", 1, 1, 1, "generic", "Checks whether a key exists in the skiplist store."},
+    /* SAVE             */ {1, "write", 0, 0, 0, "server", "Saves the dataset to disk."},
+    /* COMMAND          */ {-1, "readonly", 0, 0, 0, "server", "Returns information about commands."},
+    /* SYNC             */ {1, "write", 0, 0, 0, "replication", "Starts a full synchronization with a replica."},
+    /* ECHO             */ {2, "readonly", 0, 0, 0, "connection", "Echoes the given message."},
+    /* FLUSHALL         */ {1, "write", 0, 0, 0, "server", "Removes all keys from all databases."},
+    /* DBCOUNT          */ {1, "readonly", 0, 0, 0, "server", "Returns the number of keys in the database."},
+    /* PING             */ {-1, "readonly", 0, 0, 0, "connection", "Returns PONG."},
+    /* CONFIG_CMD       */ {-2, "readonly", 0, 0, 0, "server", "Returns configuration parameters."},
+    /* KVS_CMD_LPUSH    */ {-3, "write", 1, 1, 1, "list", "Prepends one or more elements to a list."},
+    /* KVS_CMD_RPUSH    */ {-3, "write", 1, 1, 1, "list", "Appends one or more elements to a list."},
+    /* KVS_CMD_LPOP     */ {2, "write", 1, 1, 1, "list", "Removes and returns the first element of a list."},
+    /* KVS_CMD_RPOP     */ {2, "write", 1, 1, 1, "list", "Removes and returns the last element of a list."},
+    /* KVS_CMD_BLPOP    */ {-3, "write", 1, -2, 1, "list", "Removes and returns the first element, blocking if needed."},
+    /* KVS_CMD_BRPOP    */ {-3, "write", 1, -2, 1, "list", "Removes and returns the last element, blocking if needed."},
+    /* KVS_CMD_LLEN     */ {2, "readonly", 1, 1, 1, "list", "Returns the length of a list."},
+    /* KVS_CMD_LRANGE   */ {4, "readonly", 1, 1, 1, "list", "Returns a range of elements from a list."},
+};
+_Static_assert(sizeof(g_cmd_meta) / sizeof(g_cmd_meta[0]) == KVS_CMD_MAX,
+               "g_cmd_meta must match KVS_CMD_* enum");
+
+/* COMMAND 条目的 10 字段格式（Redis 7/8）：name, arity, flags, first, last,
+ * step, ACL categories, tips, key specs, subcommands */
+static void cmdEmitInfo(resp_writer_t *w, int idx) {
+  const kvs_cmd_meta_t *m = &g_cmd_meta[idx];
+  rw_fmt(w, "*10\r\n");
+  rw_bulk(w, command[idx], strlen(command[idx]));
+  rw_fmt(w, ":%d\r\n", m->arity);
+  rw_fmt(w, "*1\r\n+%s\r\n", m->flags);
+  rw_fmt(w, ":%d\r\n:%d\r\n:%d\r\n", m->first_key, m->last_key, m->step);
+  rw_str(w, "*0\r\n"); /* ACL categories */
+  rw_str(w, "*0\r\n"); /* tips */
+  rw_str(w, "*0\r\n"); /* key specs */
+  rw_str(w, "*0\r\n"); /* subcommands */
+}
+
+/* COMMAND DOCS 的一条：name + [summary, since, group]（RESP2 下是偶数长度数组） */
+static void cmdEmitDocs(resp_writer_t *w, int idx) {
+  const kvs_cmd_meta_t *m = &g_cmd_meta[idx];
+  rw_bulk(w, command[idx], strlen(command[idx]));
+  rw_fmt(w, "*6\r\n");
+  rw_str(w, "$7\r\nsummary\r\n");
+  rw_bulk(w, m->summary, strlen(m->summary));
+  rw_str(w, "$5\r\nsince\r\n$5\r\n1.0.0\r\n");
+  rw_str(w, "$5\r\ngroup\r\n");
+  rw_bulk(w, m->group, strlen(m->group));
+}
+
+static int cmdMetaCount(void) {
+  return COMMAND_COUNT < KVS_CMD_MAX ? COMMAND_COUNT : KVS_CMD_MAX;
+}
+
 kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
                                  char *response, int resp_cap) {
   kvs_result_t result = {0};
@@ -861,50 +950,59 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
     break;
   }
   case COMMAND: {
-    // 每个命令 6 个元素：name, arity, flags, first-key, last-key, step
-    struct {
-      const char *name;
-      int arity;
-      const char *flags;
-      int first_key;
-      int last_key;
-      int step;
-    } cmd_info[] = {
-        {"set", 3, "write", 1, 1, 1},     {"get", 2, "readonly", 1, 1, 1},
-        {"del", -2, "write", 1, -1, 1},   {"mod", 3, "write", 1, 1, 1},
-        {"exist", 2, "readonly", 1, 1, 1}, {"rset", 3, "write", 1, 1, 1},
-        {"rget", 2, "readonly", 1, 1, 1},  {"rdel", 2, "write", 1, 1, 1},
-        {"rmod", 3, "write", 1, 1, 1},     {"rexist", 2, "readonly", 1, 1, 1},
-        {"hset", 3, "write", 1, 1, 1},     {"hget", 2, "readonly", 1, 1, 1},
-        {"hdel", 2, "write", 1, 1, 1},     {"hmod", 3, "write", 1, 1, 1},
-        {"hexist", 2, "readonly", 1, 1, 1}, {"skset", 3, "write", 1, 1, 1},
-        {"skget", 2, "readonly", 1, 1, 1},  {"skdel", 2, "write", 1, 1, 1},
-        {"skmod", 3, "write", 1, 1, 1},    {"skexist", 2, "readonly", 1, 1, 1},
-        {"save", 1, "write", 0, 0, 0},     {"command", 0, "readonly", 0, 0, 0},
-        {"flushall", 1, "write", 0, 0, 0}, {"dbcount", 1, "readonly", 0, 0, 0},
-        {"ping", -1, "readonly", 0, 0, 0}, {"config", -2, "readonly", 0, 0, 0},
-        // list（FEAT-001）
-        {"lpush", -3, "write", 1, 1, 1},   {"rpush", -3, "write", 1, 1, 1},
-        {"lpop", 2, "write", 1, 1, 1},     {"rpop", 2, "write", 1, 1, 1},
-        {"blpop", -3, "write", 1, -2, 1},  {"brpop", -3, "write", 1, -2, 1},
-        {"llen", 2, "readonly", 1, 1, 1},  {"lrange", 4, "readonly", 1, 1, 1}};
-    int cmd_count = sizeof(cmd_info) / sizeof(cmd_info[0]);
-
+    const char *sub = (count >= 2) ? tokens[1] : NULL;
+    int total = cmdMetaCount();
     resp_writer_t w;
     rw_init(&w, response, resp_cap);
-    rw_fmt(&w, "*%d\r\n", cmd_count);
 
-    for (int i = 0; i < cmd_count && !w.overflow; i++) {
-      // 6 个元素：name, arity, flags, first-key, last-key, step
-      rw_str(&w, "*6\r\n");
-      rw_bulk(&w, cmd_info[i].name, strlen(cmd_info[i].name));
-      rw_fmt(&w, ":%d\r\n", cmd_info[i].arity);
-      rw_str(&w, "*1\r\n");
-      rw_bulk(&w, cmd_info[i].flags, strlen(cmd_info[i].flags));
-      rw_fmt(&w, ":%d\r\n", cmd_info[i].first_key);
-      rw_fmt(&w, ":%d\r\n", cmd_info[i].last_key);
-      rw_fmt(&w, ":%d\r\n", cmd_info[i].step);
+    if (sub && strcasecmp(sub, "count") == 0) {
+      rw_fmt(&w, ":%d\r\n", total);
+    } else if (sub && strcasecmp(sub, "list") == 0) {
+      rw_fmt(&w, "*%d\r\n", total);
+      for (int i = 0; i < total && !w.overflow; i++)
+        rw_bulk(&w, command[i], strlen(command[i]));
+    } else if (sub && strcasecmp(sub, "info") == 0) {
+      if (count <= 2) {
+        rw_str(&w, "*0\r\n");
+      } else {
+        rw_fmt(&w, "*%d\r\n", count - 2);
+        for (int a = 2; a < count && !w.overflow; a++) {
+          int idx = cmdHashLookup(tokens[a], strlen(tokens[a]));
+          if (idx < 0 || idx >= total)
+            rw_str(&w, "*-1\r\n");
+          else
+            cmdEmitInfo(&w, idx);
+        }
+      }
+    } else if (sub && strcasecmp(sub, "docs") == 0) {
+      /* redis-cli 8.x 交互模式启动时必发：返回 RESP2 的 [name, docs] 扁平数组 */
+      int idxs[KVS_CMD_MAX];
+      int n = 0;
+      if (count <= 2) {
+        for (int i = 0; i < total; i++)
+          idxs[n++] = i;
+      } else {
+        for (int a = 2; a < count; a++) {
+          int idx = cmdHashLookup(tokens[a], strlen(tokens[a]));
+          if (idx >= 0 && idx < total)
+            idxs[n++] = idx;
+        }
+      }
+      rw_fmt(&w, "*%d\r\n", n * 2);
+      for (int i = 0; i < n && !w.overflow; i++)
+        cmdEmitDocs(&w, idxs[i]);
+    } else if (sub && strcasecmp(sub, "getkeys") == 0) {
+      rw_init(&w, response, resp_cap);
+      rw_str(&w, "-ERR COMMAND GETKEYS is not supported\r\n");
+    } else if (sub) {
+      rw_init(&w, response, resp_cap);
+      rw_str(&w, "-ERR unknown subcommand\r\n");
+    } else {
+      rw_fmt(&w, "*%d\r\n", total);
+      for (int i = 0; i < total && !w.overflow; i++)
+        cmdEmitInfo(&w, i);
     }
+
     if (w.overflow) {
       rw_init(&w, response, resp_cap);
       rw_str(&w, "-ERR command table too large for response buffer\r\n");
