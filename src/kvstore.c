@@ -286,6 +286,97 @@ static int cmdMetaCount(void) {
   return COMMAND_COUNT < KVS_CMD_MAX ? COMMAND_COUNT : KVS_CMD_MAX;
 }
 
+/* 需要 WAL 预写的写命令（与各 case 里置 need_aof 的条件对应） */
+static int cmdNeedsAof(int cmd) {
+  switch (cmd) {
+  case KVS_CMD_SET:
+  case KVS_CMD_DEL:
+  case KVS_CMD_MOD:
+  case KVS_CMD_RSET:
+  case KVS_CMD_RDEL:
+  case KVS_CMD_RMOD:
+  case KVS_CMD_HSET:
+  case KVS_CMD_HDEL:
+  case KVS_CMD_HMOD:
+  case KVS_CMD_SKSET:
+  case KVS_CMD_SKDEL:
+  case KVS_CMD_SKMOD:
+  case KVS_CMD_LPUSH:
+  case KVS_CMD_RPUSH:
+  case KVS_CMD_LPOP:
+  case KVS_CMD_RPOP:
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+/* 与执行阶段一致的参数个数检查，避免把必然失败的命令写进 AOF */
+static int cmdAofArityOk(int cmd, int argc) {
+  switch (cmd) {
+  case KVS_CMD_SET:
+  case KVS_CMD_MOD:
+  case KVS_CMD_RSET:
+  case KVS_CMD_RMOD:
+  case KVS_CMD_HSET:
+  case KVS_CMD_HMOD:
+  case KVS_CMD_SKSET:
+  case KVS_CMD_SKMOD:
+    return argc == 3;
+  case KVS_CMD_DEL:
+  case KVS_CMD_RDEL:
+  case KVS_CMD_HDEL:
+  case KVS_CMD_SKDEL:
+  case KVS_CMD_LPOP:
+  case KVS_CMD_RPOP:
+    return argc == 2;
+  case KVS_CMD_LPUSH:
+  case KVS_CMD_RPUSH:
+    return argc >= 3;
+  default:
+    return 0;
+  }
+}
+
+/*
+ * WAL 预写：在修改存储引擎之前把原始 RESP 命令追加到 AOF，并立即提交 SQ。
+ * 返回 1 表示已预写（执行成功后不要再写一次），0 表示不需要或写入失败。
+ *
+ * 说明：依赖运行时状态才会失败的命令（key 不存在/空列表）无法在预写阶段判断，
+ * 可能留下一条 no-op 记录；回放时同样的状态会再次失败，不影响最终数据。
+ * BLPOP/BRPOP 的 AOF 记录是"实际弹出效果"（LPOP/RPOP），仍在执行后写。
+ */
+int kvs_aof_prelog(char *tokens[], int argc, const char *msg, int msg_len) {
+  if (g_config.enable_incremental_persist != 1)
+    return 0;
+  if (!Icr_log || Icr_log->file_fd < 0)
+    return 0;
+  if (!tokens || !tokens[0] || argc <= 0 || !msg || msg_len <= 0)
+    return 0;
+
+  int cmd = cmdHashLookup(tokens[0], (int)strlen(tokens[0]));
+  if (cmd < 0 || cmd >= KVS_CMD_MAX || !cmdNeedsAof(cmd))
+    return 0;
+  if (!cmdAofArityOk(cmd, argc))
+    return 0;
+
+  char *buf = (char *)malloc((size_t)msg_len + 1);
+  if (!buf)
+    return 0;
+  memcpy(buf, msg, (size_t)msg_len);
+  buf[msg_len] = '\0';
+
+  if (uringAsyncWrite(Icr_log->file_fd, buf, (size_t)msg_len, 0, writeCallback,
+                      buf) < 0) {
+    free(buf);
+    return 0;
+  }
+
+  /* SQ 只是用户态队列：必须在改内存之前 submit，否则崩溃时记录还在环里 */
+  uringFlush();
+  return 1;
+}
+
 kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
                                  char *response, int resp_cap) {
   kvs_result_t result = {0};

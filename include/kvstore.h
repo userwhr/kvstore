@@ -49,6 +49,9 @@ int kvs_split_token(char *msg, char *tokens[]);
 kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
                                  char *response, int resp_cap);
 
+/* WAL 预写：修改存储引擎前先把原始命令追加进 AOF；返回 1 表示已预写 */
+int kvs_aof_prelog(char *tokens[], int argc, const char *msg, int msg_len);
+
 // Cmd.c 命令哈希表
 void cmdHashTableInit(void);
 int cmdHashLookup(const char *cmd, int cmd_len);

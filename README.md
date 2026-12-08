@@ -533,6 +533,11 @@ kvstore/
 
 效果：20000 条 `SET`（pipeline=100）的 `io_uring_enter` 从 20000 次降到 **200 次**。
 
+> 注：v1.1.0 之后 AOF 改为 WAL —— 必须先 `uringFlush()` 把记录提交给内核，
+> 再去改内存，因此 AOF 路径恢复为每条写命令一次 submit，不再是 200 次；
+> 批量提交现在主要作用于 RDB / 非 WAL 路径。下面的 AOF 性能数据采集于
+> WAL 改造之前。
+
 ### 9.2 与 Redis 的对比（AOF 开启）
 
 > 测试条件：同一台 4 vCPU 虚拟机、本机 loopback、同一个 `redis-benchmark` 客户端、单连接（c=1）
@@ -566,7 +571,9 @@ kvstore/
 
 - 批量提交对高 pipeline 有效：pipeline=160 时从 36.3 万提升到 63.5 万 QPS（**+75%**），
   `io_uring_enter` 次数从 20000 降到 200（两个数量级）；
-- 但仍落后 Redis：每条命令都做一次 `malloc` + `memcpy` + 一个 SQE，
+- AOF 改为 WAL 后不再走"每轮一次 submit"：写命令先落 AOF 再改内存，
+  durability 优先，AOF 路径的性能会低于上表（上表为改造前数据）；
+- 仍落后 Redis：每条命令都做一次 `malloc` + `memcpy` + 一个 SQE，
   而 Redis 是把记录追加到内存 `aof_buf`，每轮事件循环只 `write` 一次；
 - 下一步：把 AOF 攒成内存缓冲区、一轮一次 `writev`，预计可抹平剩余约 35% 的差距。
 
