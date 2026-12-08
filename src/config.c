@@ -106,6 +106,8 @@ static void parse_line(char *line, KvConfig *cfg) {
     cfg->slave_rdma_port = atoi(value);
   else if (strcmp(key, "PORT") == 0)
     cfg->port = atoi(value);
+  else if (strcmp(key, "IO_THREADS") == 0)
+    cfg->io_threads = atoi(value);
   else if (strcmp(key, "MAX_SLAVES") == 0)
     cfg->max_slaves = atoi(value);
   if (cfg->enable_slave == 1) {
@@ -129,6 +131,10 @@ int load_config(const char *config_path) {
   g_config.enable_list = 1;
   g_config.port = 6379;
   g_config.max_slaves = 16;
+  /* IO 线程数（含主线程）：默认 1（关闭）。
+   * 4 vCPU / 本机压测环境下实测多线程解析反而更慢（barrier 唤醒 > 解析收益），
+   * 只有客户端在远端、核数充裕时才建议打开，见 README FEAT-002。 */
+  g_config.io_threads = 1;
   // Slave 默认配置
   strcpy(g_config.slave_of_ip, "127.0.0.1");
   g_config.slave_of_port = 6379;

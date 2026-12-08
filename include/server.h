@@ -47,6 +47,21 @@ typedef struct conn {
   int need_read;                   // 1=socket 可能还有未读数据，flush 后需继续读
   struct conn *block_next;         // 全局等待链表（FIFO：头插尾取）
   struct conn *block_prev;         // 双向便于 O(1) 摘除（断开/超时）
+  // ---------------- 批量解析结果（IO 线程 ↔ 主线程，FEAT-002） ----------------
+  // IO 线程只做 recv + 解析，把结果写到这里；主线程在屏障之后串行执行。
+  // cmds/toks 指向该 IO 线程的固定上下文（生命周期覆盖本轮事件循环）。
+  struct {
+    resp_cmd_t *cmds; // 本连接的命令描述数组
+    char **toks;      // token 指针数组的起点
+    int ncmds;        // 命令条数
+    int base;         // 解析起点（conn->rpos）
+    int len;          // 本次解析的可用字节数
+    int status;       // RESP_PARSE_*（含 PROTO / BUDGET）
+    uint8_t valid;    // 1 = 有待执行结果
+    uint8_t defer;    // 1 = 本轮解析预算耗尽，交由主线程串行处理
+  } pres;
+  int read_status;           // 0=正常，1=recv 错误，2=EOF（主线程负责收尾）
+  uint32_t epoll_events;     // 当前 epoll 关注的事件，用于跳过无意义的 MOD
 
   union {
     RCALLBACK recv_callback;

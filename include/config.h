@@ -36,6 +36,10 @@ typedef struct {
 
   // 端口
   int port;
+
+  // IO 线程数（含主线程）：1 = 单线程模式；N>1 时 N-1 个 worker 并行 recv+解析，
+  // 命令执行 / 数据结构修改仍由主线程串行完成（FEAT-002）
+  int io_threads;
 } KvConfig;
 
 // 全局配置变量（替代宏，程序中直接使用）
