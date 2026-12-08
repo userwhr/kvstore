@@ -77,6 +77,8 @@ int main(int argc, char *argv[]) {
   /* 注册信号处理函数 */
   signal(SIGINT, signal_handler);
   signal(SIGTERM, signal_handler);
+  /* 客户端提前断开时 writev 可能触发 SIGPIPE，忽略后由返回值处理 */
+  signal(SIGPIPE, SIG_IGN);
 
   // 初始化数据结构
   kvs_init();
