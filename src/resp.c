@@ -164,6 +164,248 @@ static int parseInlineCommand(const char *buf, int bufLen, char **outCmd,
   return consumed;
 }
 
+/* ==========================================================================
+ * 批量解析器（IO 线程安全）
+ *
+ * 与上面的 parseRespKvOnePass 语义保持一致，但有四个区别：
+ *   1. 不碰全局 token 池，token 连续拷贝进调用方提供的 arena，解析期间零 malloc；
+ *   2. 一次调用解析整个缓冲区里的多条完整命令，结果写进定长 cmds/toks 数组；
+ *   3. 不做命令名哈希匹配（执行阶段本来就要做一次），省掉一次 O(1) 查找；
+ *   4. 所有读取都有边界检查，任意截断输入都不会越界。
+ * ========================================================================== */
+
+void respBatchInit(resp_batch_t *b, resp_cmd_t *cmds, int max_cmds, char **toks,
+                   int max_toks, char *arena, int arena_cap) {
+  memset(b, 0, sizeof(*b));
+  b->cmds = cmds;
+  b->max_cmds = max_cmds;
+  b->toks = toks;
+  b->max_toks = max_toks;
+  b->arena = arena;
+  b->arena_cap = arena_cap;
+}
+
+void respBatchReset(resp_batch_t *b) {
+  b->ncmds = 0;
+  b->ntok = 0;
+  b->arena_used = 0;
+  b->consumed = 0;
+  b->status = RESP_PARSE_OK;
+}
+
+/* 把 [src, src+len) 拷贝成 NUL 结尾的 token 放进 arena */
+static char *arenaPut(resp_batch_t *b, const char *src, int len) {
+  if (len < 0 || b->arena_used + len + 1 > b->arena_cap)
+    return NULL;
+  char *dst = b->arena + b->arena_used;
+  if (len > 0)
+    memcpy(dst, src, (size_t)len);
+  dst[len] = '\0';
+  b->arena_used += len + 1;
+  return dst;
+}
+
+/* 有界版本 parseInt：返回 -1 表示数字溢出 */
+static int parseIntBounded(const char **pp, const char *end, int *out) {
+  const char *p = *pp;
+  long long v = 0;
+  int digits = 0;
+  while (p < end && *p >= '0' && *p <= '9') {
+    v = v * 10 + (*p - '0');
+    if (v > 0x3fffffffLL)
+      return -1;
+    p++;
+    digits++;
+  }
+  *pp = p;
+  *out = digits ? (int)v : 0;
+  return 0;
+}
+
+static void skipCrlfBounded(const char **pp, const char *end) {
+  const char *p = *pp;
+  if (p < end && *p == '\r')
+    p++;
+  if (p < end && *p == '\n')
+    p++;
+  *pp = p;
+}
+
+/*
+ * 解析一条 multibulk 命令。成功时 *pp 前移并返回 RESP_PARSE_OK；
+ * 失败时不修改 *pp，返回 RESP_PARSE_INCOMPLETE / _BUDGET / _PROTO。
+ */
+static int parseMultibulkOne(const char **pp, const char *end, resp_batch_t *b,
+                             int *out_argc, int *out_flags,
+                             int *out_consumed) {
+  const char *p = *pp;
+  p++; /* '*' */
+  int total_args = 0;
+  if (parseIntBounded(&p, end, &total_args) != 0 || total_args <= 0)
+    return RESP_PARSE_PROTO;
+
+  /* 超过 tokens 上限：只消费字节不分配 token，由上层回 -ERR */
+  int overflow = total_args > RESP_MAX_TOKENS;
+  if (p + 2 > end)
+    return RESP_PARSE_INCOMPLETE;
+  skipCrlfBounded(&p, end);
+
+  int argc = 0;
+  int tok_start = b->ntok;
+  int arena_mark = b->arena_used;
+  const char *cmd_start = *pp;
+
+  for (int i = 0; i < total_args; i++) {
+    /* 注意：p >= end 表示连接缓冲区正好截断在命令中间（例如只收到了
+     * "*3\r\n"），这是"数据不完整"而不是协议错误，必须等下一批数据，
+     * 否则会错位消费后续命令。 */
+    if (p >= end)
+      return RESP_PARSE_INCOMPLETE;
+    if (*p != '$')
+      return RESP_PARSE_PROTO;
+    p++;
+    if (p >= end)
+      return RESP_PARSE_INCOMPLETE;
+
+    int len = 0;
+    if (parseIntBounded(&p, end, &len) != 0 || len < 0)
+      return RESP_PARSE_PROTO;
+    if (p + 2 > end)
+      return RESP_PARSE_INCOMPLETE;
+    skipCrlfBounded(&p, end);
+    if ((size_t)len > (size_t)(end - p))
+      return RESP_PARSE_INCOMPLETE;
+
+    if (!overflow) {
+      char *t = arenaPut(b, p, len);
+      if (!t) { /* arena 放不下：回滚本条命令已分配的 token */
+        b->ntok = tok_start;
+        b->arena_used = arena_mark;
+        return RESP_PARSE_BUDGET;
+      }
+      b->toks[b->ntok++] = t;
+      argc++;
+    }
+
+    p += len;
+    if (p + 2 > end)
+      return RESP_PARSE_INCOMPLETE;
+    skipCrlfBounded(&p, end);
+  }
+
+  *out_argc = overflow ? 0 : argc;
+  *out_flags = overflow ? RESP_CMD_F_OVERFLOW : 0;
+  *out_consumed = (int)(p - cmd_start);
+  *pp = p;
+  return RESP_PARSE_OK;
+}
+
+/* 解析一条 inline 命令（"PING\r\n" / "SET k v\r\n"） */
+static int parseInlineOne(const char **pp, const char *end, resp_batch_t *b,
+                          int *out_argc, int *out_flags, int *out_consumed) {
+  const char *start = *pp;
+  const char *p = start;
+
+  while (p < end && (*p == ' ' || *p == '\t'))
+    p++;
+
+  const char *line_end = p;
+  while (line_end < end && *line_end != '\r' && *line_end != '\n')
+    line_end++;
+  if (line_end >= end)
+    return RESP_PARSE_INCOMPLETE; /* 行还没收全 */
+  if (line_end == p)
+    return RESP_PARSE_PROTO;
+
+  int argc = 0;
+  int overflow = 0;
+  int tok_start = b->ntok;
+  int arena_mark = b->arena_used;
+
+  const char *q = p;
+  while (q < line_end) {
+    while (q < line_end && (*q == ' ' || *q == '\t'))
+      q++;
+    if (q >= line_end)
+      break;
+    const char *t = q;
+    while (q < line_end && *q != ' ' && *q != '\t')
+      q++;
+    int len = (int)(q - t);
+
+    if (overflow || argc >= RESP_MAX_TOKENS) {
+      overflow = 1;
+      continue; /* 继续扫描完整行，保证字节消费正确 */
+    }
+    char *dst = arenaPut(b, t, len);
+    if (!dst) {
+      b->ntok = tok_start;
+      b->arena_used = arena_mark;
+      return RESP_PARSE_BUDGET;
+    }
+    b->toks[b->ntok++] = dst;
+    argc++;
+  }
+
+  const char *e = line_end;
+  if (e < end && *e == '\r')
+    e++;
+  if (e < end && *e == '\n')
+    e++;
+
+  *out_argc = overflow ? 0 : argc;
+  *out_flags = overflow ? RESP_CMD_F_OVERFLOW : 0;
+  *out_consumed = (int)(e - start);
+  *pp = e;
+  return RESP_PARSE_OK;
+}
+
+int respParseBatch(const char *buf, int len, resp_batch_t *b) {
+  const char *p = buf;
+  const char *end = buf + len;
+  int start_ncmds = b->ncmds; /* 追加语义：返回值只统计本次新增的命令数 */
+
+  b->consumed = 0;
+  b->status = RESP_PARSE_OK;
+
+  while (p < end) {
+    int cmd_off = (int)(p - buf);
+
+    /* 预留最坏情况：一条命令最多 RESP_MAX_TOKENS 个 token */
+    if (b->ncmds >= b->max_cmds ||
+        b->ntok + RESP_MAX_TOKENS > b->max_toks) {
+      b->status = RESP_PARSE_BUDGET;
+      b->consumed = cmd_off;
+      return b->ncmds - start_ncmds;
+    }
+
+    int argc = 0, flags = 0, consumed = 0;
+    int st = (*p == '*')
+                 ? parseMultibulkOne(&p, end, b, &argc, &flags, &consumed)
+                 : parseInlineOne(&p, end, b, &argc, &flags, &consumed);
+
+    if (st != RESP_PARSE_OK) {
+      b->status = st;
+      /* 协议错误：上层会丢弃整个接收缓冲区 */
+      b->consumed = (st == RESP_PARSE_PROTO) ? len : cmd_off;
+      return b->ncmds - start_ncmds;
+    }
+
+    resp_cmd_t *c = &b->cmds[b->ncmds++];
+    c->off = cmd_off;
+    c->consumed = consumed;
+    c->tok_idx = b->ntok - argc;
+    c->argc = (uint16_t)argc;
+    c->flags = (uint8_t)flags;
+    c->pad = 0;
+    b->consumed = cmd_off + consumed;
+  }
+
+  b->status = RESP_PARSE_OK;
+  b->consumed = len;
+  return b->ncmds - start_ncmds;
+}
+
 int parseRespKvOnePass(const char *buf, int bufLen, char **outCmd,
                        char **params, int *paramCnt, StoreType *type) {
   const char *p = buf;

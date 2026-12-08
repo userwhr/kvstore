@@ -5,6 +5,7 @@
 #include "config.h"
 #include "slave_manager.h"
 #include "repl_backlog.h"
+#include "thread_pool.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -45,6 +46,36 @@ int g_slave_fd =
     -1; /* Slave 模式下：与 Master 的连接 fd，Master 端不使用 */
 
 struct conn conn_list[CONNECTION_SIZE] = {0};
+
+/* ========================================================================
+ * IO 线程池（FEAT-002）
+ *
+ * 分工：
+ *   IO 线程（含主线程）：recv() 把数据从内核搬到用户态 + 批量解析 RESP
+ *   主线程：解析结果串行执行 → 修改全局数据结构、写 AOF/backlog、入发送队列
+ *
+ * 每个 IO 线程持有自己的一份解析内存（命令描述、token 指针、token 字节区），
+ * 一轮内多个连接的结果都追加在里面，屏障之后由主线程统一执行，执行完才能
+ * 重置。因此热路径上没有任何 malloc，也没有锁：连接在一轮内只属于一个线程。
+ * ====================================================================== */
+#define IO_MAX_THREADS 8
+
+typedef struct {
+  resp_batch_t batch;
+  resp_cmd_t cmds[RESP_BATCH_MAX_CMDS];
+  char *toks[RESP_BATCH_MAX_TOKS];
+  char arena[RESP_BATCH_ARENA];
+} io_ctx_t;
+
+typedef struct {
+  int *fds;
+  int n;
+  int nthreads;
+} io_round_t;
+
+static io_ctx_t *g_io_ctx = NULL; /* [g_io_threads]，下标 0 固定给主线程 */
+static int g_io_threads = 1;      /* 含主线程的总数 */
+static tp_pool_t *g_io_pool = NULL;
 
 /* 暂停屏障：同步线程在表关账前暂停主线程 */
 static int g_pause_event_fd = -1;
@@ -133,17 +164,23 @@ static void conn_update_events(int fd) {
   conn_t *c = &conn_list[fd];
   if (c->fd != fd) return;
 
+  int ev;
+
   /* Master 上已交给 forwarder 的 Slave 连接：只保留断连通知，不再读数据 */
   if (c->is_slave && !g_config.enable_slave) {
-    int ev = EPOLLRDHUP;
+    ev = EPOLLRDHUP;
     if (c->send_queue_cnt > 0) ev |= EPOLLOUT;
-    set_event(fd, ev, 0);
-    return;
+  } else {
+    ev = EPOLLIN;
+    if (c->state == CONN_BLOCKED) ev |= EPOLLRDHUP;
+    if (c->send_queue_cnt > 0) ev |= EPOLLOUT;
   }
 
-  int ev = EPOLLIN;
-  if (c->state == CONN_BLOCKED) ev |= EPOLLRDHUP;
-  if (c->send_queue_cnt > 0) ev |= EPOLLOUT;
+  /* 事件掩码没变就不做 epoll_ctl：每个请求能省掉 1~2 次系统调用。
+   * 但带 EPOLLOUT 时必须强制 MOD：ET 模式下缓冲区写满（EAGAIN）后如果没有
+   * 新边沿，epoll 不会再通知可写，队列里的响应会永久卡住。 */
+  uint32_t want = (uint32_t)ev | EPOLLET;
+  if (c->epoll_events == want && !(want & EPOLLOUT)) return;
   set_event(fd, ev, 0);
 }
 
@@ -378,14 +415,13 @@ static void close_conn(int fd) {
 
 int set_event(int fd, int event, int flag) {
   struct epoll_event ev;
-  ev.events = event | EPOLLET; // 边缘触发
+  ev.events = (uint32_t)event | EPOLLET; // 边缘触发
   ev.data.fd = fd;
 
-  if (flag) { // non-zero add
-    return epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev);
-  } else { // zero mod
-    return epoll_ctl(epfd, EPOLL_CTL_MOD, fd, &ev);
-  }
+  int ret = epoll_ctl(epfd, flag ? EPOLL_CTL_ADD : EPOLL_CTL_MOD, fd, &ev);
+  if (ret == 0 && fd >= 0 && fd < CONNECTION_SIZE && conn_list[fd].fd == fd)
+    conn_list[fd].epoll_events = ev.events;
+  return ret;
 }
 
 int event_register(int fd, int event) {
@@ -479,108 +515,223 @@ static void conn_make_room(conn_t *conn) {
   }
 }
 
+/* ==================== 解析结果执行（主线程串行） ==================== */
+
+/* 执行一条已解析命令：业务处理 + AOF/backlog + 响应入队 */
+static void execute_one_cmd(conn_t *conn, int fd, char *tokens[], int argc,
+                            char *msg, int msg_len, int curr_off, int cap) {
+  kvs_result_t kvs_ret;
+  kvs_ret = kvs_filter_protocol(fd, tokens, msg, argc, conn->wbuffer + curr_off,
+                                cap);
+  int curr_len = kvs_ret.len;
+
+  if (kvs_ret.list_pushed) g_ready_pending = 1;
+
+  if (kvs_ret.need_aof && g_config.enable_incremental_persist == 1) {
+    char *async_buf = (char *)malloc(msg_len + 1);
+    if (async_buf) {
+      memcpy(async_buf, msg, msg_len);
+      async_buf[msg_len] = '\0';
+      if (uringAsyncWrite(Icr_log->file_fd, async_buf, msg_len, 0,
+                          writeCallback, async_buf) < 0)
+        free(async_buf);
+    }
+  } else if (kvs_ret.aof_cmd && kvs_ret.aof_key) {
+    /* 阻塞命令的弹出效果：改写为等价的 LPOP/RPOP 写日志 */
+    aof_write_rewritten(kvs_ret.aof_cmd, kvs_ret.aof_key);
+  }
+
+  /* 复制 backlog：与 AOF 同源，只记录已提交的命令 */
+  if (!g_config.enable_slave) {
+    if (kvs_ret.need_aof || kvs_ret.need_repl) {
+      if (repl_append(msg, (size_t)msg_len) == 0)
+        fprintf(stderr, "[REPL] backlog append failed\r\n");
+    } else if (kvs_ret.aof_cmd && kvs_ret.aof_key) {
+      repl_append_rewritten(kvs_ret.aof_cmd, kvs_ret.aof_key);
+    }
+  }
+
+  if (kvs_ret.client_type == CLIENT_TYPE_SLAVE)
+    conn->is_slave = 1;
+
+  if (kvs_ret.no_reply) /* 已挂起为阻塞态：本轮不再产生响应 */
+    return;
+
+  conn_queue_push(conn, curr_off, curr_len);
+}
+
 /*
- * 处理连接接收缓冲区里已到达的完整命令。
- * 返回 0 正常；-1 连接已关闭。
- * 遇到阻塞命令（no_reply）时立即停止解析，剩余数据留到解除阻塞后再处理。
+ * 执行一个连接本轮解析出的所有命令（只在主线程调用）。
+ * 执行途中连接可能挂起（BLPOP）或发送缓冲区不足，此时剩下的已解析命令
+ * 直接丢弃：rpos 没有推进，下一轮会重新解析，语义不受影响。
+ */
+static void execute_parsed(int fd) {
+  conn_t *conn = &conn_list[fd];
+  if (conn->fd != fd || !conn->pres.valid) return;
+
+  conn->pres.valid = 0;
+  if (conn->read_status == 1) return; /* recv 出错：不再产生新响应 */
+
+  resp_cmd_t *cmds = conn->pres.cmds;
+  char **toks = conn->pres.toks;
+  int base = conn->pres.base;
+
+  for (int i = 0; i < conn->pres.ncmds; i++) {
+    if (conn->state == CONN_BLOCKED || g_pause_request) return;
+
+    int curr_off = conn_tail_off(conn);
+    int cap = BUFFER_LENGTH - curr_off;
+    if (cap < RESP_MIN_RESERVE || conn->send_queue_cnt >= MAX_SEND_QUEUE)
+      return;
+
+    resp_cmd_t *pc = &cmds[i];
+    int absoff = base + pc->off;
+
+    /* 参数个数超限：解析器已完整消费，这里回错误即可 */
+    if (pc->flags & RESP_CMD_F_OVERFLOW) {
+      if (conn_reply_static(conn, "-ERR too many arguments\r\n") != 0) return;
+      conn->rpos = absoff + pc->consumed;
+      continue;
+    }
+
+    char *tokens[RESP_MAX_TOKENS] = {0};
+    for (int t = 0; t < pc->argc; t++)
+      tokens[t] = toks[pc->tok_idx + t];
+
+    execute_one_cmd(conn, fd, tokens, pc->argc, conn->rbuffer + absoff,
+                    pc->consumed, curr_off, cap);
+    conn->rpos = absoff + pc->consumed;
+
+    if (conn->state == CONN_BLOCKED) return;
+  }
+
+  /* 协议错误：与旧实现一致，丢弃当前接收缓冲区里的全部内容 */
+  if (conn->pres.status == RESP_PARSE_PROTO) {
+    conn_reply_static(conn, "-ERR protocol error\r\n");
+    conn->rpos = base + conn->pres.len;
+  }
+}
+
+/*
+ * 解析连接接收缓冲区里的完整命令（IO 线程 / 主线程均可调用）。
+ * 结果追加进本线程的 g_io_ctx[wid]，一轮内的多个连接互不覆盖。
+ */
+static void conn_parse_phase(conn_t *conn, int wid) {
+  conn->pres.valid = 0;
+  conn->pres.defer = 0;
+
+  if (conn->state == CONN_BLOCKED) return;
+
+  int avail = conn->rlength - conn->rpos;
+  if (avail <= 0) return;
+
+  io_ctx_t *x = &g_io_ctx[wid];
+  resp_batch_t *b = &x->batch;
+
+  /* 本轮预算连一条命令都放不下：留给主线程串行补处理 */
+  if (b->ncmds >= b->max_cmds ||
+      b->max_toks - b->ntok < RESP_MAX_TOKENS ||
+      b->arena_cap - b->arena_used < 8192) {
+    conn->pres.defer = 1;
+    return;
+  }
+
+  int cmd_start = b->ncmds;
+  int n = respParseBatch(conn->rbuffer + conn->rpos, avail, b);
+
+  conn->pres.cmds = &b->cmds[cmd_start];
+  /* tok_idx 是相对 b->toks 的绝对下标，这里保留整个 token 数组的基址 */
+  conn->pres.toks = b->toks;
+  conn->pres.ncmds = n;
+  conn->pres.base = conn->rpos;
+  conn->pres.len = avail;
+  conn->pres.status = b->status;
+  conn->pres.valid = 1;
+}
+
+/* IO 线程：只把 socket 里已就绪的数据搬进 rbuffer，不执行任何命令 */
+static void conn_read_phase(int fd, int wid) {
+  conn_t *conn = &conn_list[fd];
+  if (conn->fd != fd) return;
+
+  conn->read_status = 0;
+
+  /* 已交给 forwarder 的 Slave 连接不归 Reactor 读 */
+  if (!g_config.enable_slave && conn->is_slave) return;
+
+  if (ensure_rbuffer(conn) != 0) {
+    conn->read_status = 1;
+    return;
+  }
+
+  for (;;) {
+    conn_make_room(conn);
+    int space = conn->rbuf_cap - conn->rlength;
+    if (space <= 0) { /* 用户态缓冲区已满：socket 里可能还有数据 */
+      conn->need_read = 1;
+      break;
+    }
+
+    ssize_t ret = recv(fd, conn->rbuffer + conn->rlength, (size_t)space, 0);
+    if (ret < 0) {
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        conn->need_read = 0; /* socket 已读空 */
+        break;
+      }
+      conn->read_status = 1; /* 其他错误：主线程在屏障后 close */
+      return;
+    }
+    if (ret == 0) {
+      /* 对端关闭：已经收到的完整命令仍要解析/执行（客户端可能只是半关闭），
+       * 解析完再交给主线程收尾，不能直接 return 丢掉缓冲区 */
+      conn->read_status = 2;
+      break;
+    }
+    conn->rlength += (int)ret;
+
+    /* 阻塞期间只收不解析，保持与旧行为一致 */
+    if (conn->state == CONN_BLOCKED) continue;
+  }
+
+  conn_parse_phase(conn, wid);
+}
+
+/* fork-join 任务体：按 worker 下标做 stride 分片，负载比连续分片更均匀 */
+static void io_round_read(void *arg, int wid) {
+  io_round_t *r = (io_round_t *)arg;
+  respBatchReset(&g_io_ctx[wid].batch);
+
+  for (int i = wid; i < r->n; i += r->nthreads) {
+    int fd = r->fds[i];
+    if (fd < 0 || fd >= CONNECTION_SIZE) continue;
+    conn_read_phase(fd, wid);
+  }
+}
+
+/*
+ * 单线程路径：解析并执行完缓冲区里的命令。
+ * 用于 IO_THREADS=1、reactor_resume_drain、send_cb 里的续处理等场景。
  */
 static int process_buffered(int fd) {
   conn_t *conn = &conn_list[fd];
   if (conn->fd != fd) return -1;
 
-  while (conn->state != CONN_BLOCKED && conn->rpos < conn->rlength) {
-    if (g_pause_request)
-      break;
-    char *cmd = NULL;
-    char *params[PARSE_MAX_PARAMS] = {0};
-    int paramCnt = 0;
-    StoreType type;
+  int guard = 0;
+  while (guard++ < 4096) {
+    if (conn->state == CONN_BLOCKED || g_pause_request) break;
+    if (conn->rpos >= conn->rlength) break;
+    if (conn->send_queue_cnt >= MAX_SEND_QUEUE) break;
+    if (BUFFER_LENGTH - conn_tail_off(conn) < RESP_MIN_RESERVE) break;
 
-    int consumed = parseRespKvOnePass(conn->rbuffer + conn->rpos,
-                                      conn->rlength - conn->rpos, &cmd,
-                                      &params[0], &paramCnt, &type);
-    if (consumed == 0) /* 数据不完整，等待更多数据 */
-      break;
-    if (consumed == -1) { /* 协议格式错误：回错误并丢弃当前缓冲区内容 */
-      conn_reply_static(conn, "-ERR protocol error\r\n");
-      tokenPoolFreeAll(cmd, params, paramCnt);
-      conn->rpos = conn->rlength;
-      break;
-    }
-    /* consumed < -1: 命令不存在或参数超限，consumed 的绝对值为已消耗字节数 */
-    if (consumed < -1) {
-      consumed = -consumed;
-    }
+    int before = conn->rpos;
+    respBatchReset(&g_io_ctx[0].batch);
+    conn_parse_phase(conn, 0);
+    if (!conn->pres.valid) break;
 
-    /* 参数个数超过 tokens 上限：解析器已完整消费，这里回错误即可 */
-    if (cmd == NULL) {
-      if (conn_reply_static(conn, "-ERR too many arguments\r\n") != 0)
-        break;
-      conn->rpos += consumed;
-      continue;
-    }
-
-    /* 构造原始 RESP 消息 */
-    char *msg = conn->rbuffer + conn->rpos;
-    int msg_len = consumed;
-
-    char *tokens[20] = {0};
-    tokens[0] = cmd;
-    for (int i = 0; i < paramCnt; i++)
-      tokens[i + 1] = params[i];
-
-    int curr_off = conn_tail_off(conn);
-    int cap = BUFFER_LENGTH - curr_off;
-    if (cap < RESP_MIN_RESERVE || conn->send_queue_cnt >= MAX_SEND_QUEUE) {
-      /* 发送队列/缓冲区快满：先 flush，剩余输入稍后继续处理 */
-      tokenPoolFreeAll(cmd, params, paramCnt);
-      break;
-    }
-
-    kvs_result_t kvs_ret;
-    kvs_ret = kvs_filter_protocol(fd, tokens, msg, paramCnt + 1,
-                                  conn->wbuffer + curr_off, cap);
-    int curr_len = kvs_ret.len;
-
-    if (kvs_ret.list_pushed) g_ready_pending = 1;
-
-    if (kvs_ret.need_aof && g_config.enable_incremental_persist == 1) {
-      char *async_buf = (char *)malloc(msg_len + 1);
-      if (async_buf) {
-        memcpy(async_buf, msg, msg_len);
-        async_buf[msg_len] = '\0';
-        if (uringAsyncWrite(Icr_log->file_fd, async_buf, msg_len, 0,
-                            writeCallback, async_buf) < 0)
-          free(async_buf);
-      }
-    } else if (kvs_ret.aof_cmd && kvs_ret.aof_key) {
-      /* 阻塞命令的弹出效果：改写为等价的 LPOP/RPOP 写日志 */
-      aof_write_rewritten(kvs_ret.aof_cmd, kvs_ret.aof_key);
-    }
-
-    /* 复制 backlog：与 AOF 同源，只记录已提交的命令 */
-    if (!g_config.enable_slave) {
-      if (kvs_ret.need_aof || kvs_ret.need_repl) {
-        if (repl_append(msg, (size_t)msg_len) == 0)
-          fprintf(stderr, "[REPL] backlog append failed\r\n");
-      } else if (kvs_ret.aof_cmd && kvs_ret.aof_key) {
-        repl_append_rewritten(kvs_ret.aof_cmd, kvs_ret.aof_key);
-      }
-    }
-
-    if (kvs_ret.client_type == CLIENT_TYPE_SLAVE) {
-      conn_list[fd].is_slave = 1;
-    }
-
-    tokenPoolFreeAll(cmd, params, paramCnt);
-
-    conn->rpos += consumed;
-
-    if (kvs_ret.no_reply) /* 已挂起为阻塞态：本轮不再产生响应 */
-      break;
-
-    if (conn_queue_push(conn, curr_off, curr_len) != 0)
-      break;
+    int status = conn->pres.status;
+    execute_parsed(fd);
+    if (status != RESP_PARSE_BUDGET) break; /* 不完整/协议错：不会再有完整命令 */
+    if (conn->rpos == before) break;
   }
 
   conn_update_events(fd);
@@ -876,6 +1027,45 @@ int react_entrence(unsigned short port, kvs_handler hd) {
     event_register(g_slave_fd, EPOLLIN);
   }
 
+  /* ==================== 初始化 IO 线程池（FEAT-002） ==================== */
+  int want = g_config.io_threads;
+  long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+  if (cpus < 1)
+    cpus = 1;
+  if (want < 1)
+    want = 1;
+  if (want > (int)cpus)
+    want = (int)cpus;
+  if (want > IO_MAX_THREADS)
+    want = IO_MAX_THREADS;
+
+  g_io_ctx = (io_ctx_t *)calloc((size_t)want, sizeof(io_ctx_t));
+  if (!g_io_ctx) {
+    want = 1;
+    g_io_ctx = (io_ctx_t *)calloc(1, sizeof(io_ctx_t));
+  }
+  if (!g_io_ctx) {
+    fprintf(stderr, "[Reactor] io ctx alloc failed\n");
+    _exit(1);
+  }
+  for (int t = 0; t < want; t++) {
+    respBatchInit(&g_io_ctx[t].batch, g_io_ctx[t].cmds, RESP_BATCH_MAX_CMDS,
+                  g_io_ctx[t].toks, RESP_BATCH_MAX_TOKS, g_io_ctx[t].arena,
+                  RESP_BATCH_ARENA);
+  }
+
+  g_io_threads = 1;
+  if (want > 1) {
+    g_io_pool = tp_create(want - 1);
+    g_io_threads = tp_worker_count(g_io_pool) + 1;
+    if (g_io_threads < 1)
+      g_io_threads = 1;
+  }
+  fprintf(stderr,
+          "[Reactor] io-threads=%d/%d (recv+parse parallel, execute serial)\n",
+          g_io_threads, want);
+  (void)hd;
+
   while (1) { // mainloop
 
     /* 暂停屏障：同步线程请求后，停在命令边界 */
@@ -888,13 +1078,22 @@ int react_entrence(unsigned short port, kvs_handler hd) {
       reactor_resume_drain();
     }
 
-    struct epoll_event events[32] = {0};
+    struct epoll_event events[64] = {0};
     /* 有阻塞等待者时按最近 deadline 唤醒，兜底 1000ms；否则永久等待 */
     int timeout = g_paused ? 1000 : blocked_wait_timeout();
-    int nready = epoll_wait(epfd, events, 32, timeout);
+    int nready = epoll_wait(epfd, events, 64, timeout);
 
-    int i = 0;
-    for (i = 0; i < nready; i++) {
+    int pending[64];
+    int npending = 0;
+    struct {
+      int fd;
+      int want_send;
+      int want_close;
+    } evs[64];
+    int nev = 0;
+
+    /* ---- 阶段 1：分类事件；listen fd 当场 accept ---- */
+    for (int i = 0; i < nready; i++) {
 
       int connfd = events[i].data.fd;
 
@@ -916,21 +1115,104 @@ int react_entrence(unsigned short port, kvs_handler hd) {
       conn_t *conn = &conn_list[connfd];
       if (conn->fd != connfd) continue; /* 同一轮内已关闭/复用 */
 
+      int is_listen = (conn->r_action.recv_callback == accept_cb);
       if (events[i].events & EPOLLIN) {
-        conn->r_action.recv_callback(connfd);
-        if (conn_list[connfd].fd != connfd) continue;
+        if (is_listen)
+          accept_cb(connfd);
+        else
+          pending[npending++] = connfd;
       }
 
-      if (events[i].events & EPOLLOUT) {
-        conn_list[connfd].send_callback(connfd);
-        if (conn_list[connfd].fd != connfd) continue;
-      }
+      evs[nev].fd = connfd;
+      evs[nev].want_send = (events[i].events & EPOLLOUT) != 0;
+      evs[nev].want_close =
+          (events[i].events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR)) != 0 &&
+          connfd != g_listen_fd;
+      nev++;
+    }
 
-      /* 对端关闭/错误：先处理完可读数据，再清理（阻塞等待者尤其重要） */
-      if ((events[i].events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR)) &&
-          connfd != g_listen_fd) {
-        close_conn(connfd);
+    /* ---- 阶段 2：IO 线程并行 recv + RESP 解析（只读 socket，不改数据） ---- */
+    if (npending > 0) {
+      io_round_t round;
+      round.fds = pending;
+      round.n = npending;
+      if (g_io_threads > 1 && npending >= g_io_threads) {
+        round.nthreads = g_io_threads;
+        tp_run(g_io_pool, io_round_read, &round);
+      } else {
+        round.nthreads = 1;
+        io_round_read(&round, 0);
       }
+    }
+
+    /* ---- 阶段 3：主线程串行执行；数据结构只在这里被修改 ---- */
+    int deferred[64];
+    int ndefer = 0;
+    for (int i = 0; i < npending; i++) {
+      int fd = pending[i];
+      conn_t *conn = &conn_list[fd];
+      if (conn->fd != fd) continue;
+
+      int need_inline = 0;
+      if (conn->pres.valid && conn->pres.status == RESP_PARSE_BUDGET)
+        need_inline = 1;
+      if (conn->pres.defer)
+        need_inline = 1;
+
+      execute_parsed(fd);
+
+      if (need_inline && conn_list[fd].fd == fd &&
+          conn_list[fd].read_status != 1)
+        deferred[ndefer++] = fd;
+    }
+
+    /* 解析预算之外的剩余命令：主线程串行补处理（罕见路径） */
+    for (int i = 0; i < ndefer; i++) {
+      int fd = deferred[i];
+      if (conn_list[fd].fd == fd)
+        process_buffered(fd);
+    }
+
+    /* ---- 阶段 4：发送本轮产生的响应；need_read 的连接继续读 ---- */
+    for (int i = 0; i < npending; i++) {
+      int fd = pending[i];
+      conn_t *conn = &conn_list[fd];
+      if (conn->fd != fd || conn->read_status == 1) continue;
+
+      /* 持续 "发队列 → 继续处理缓冲区 → 再发" 直到没有进展或 EAGAIN，
+       * 避免每个 256 条响应就回 epoll 等一次 EPOLLOUT */
+      for (int guard = 0; guard < 4096; guard++) {
+        if (conn_list[fd].fd != fd) break;
+        conn = &conn_list[fd];
+        if (conn->send_queue_cnt == 0 && conn->rpos >= conn->rlength &&
+            !conn->need_read)
+          break;
+
+        int q_before = conn->send_queue_cnt;
+        int pos_before = conn->rpos;
+        send_cb(fd);
+        if (conn_list[fd].fd != fd) break;
+        conn = &conn_list[fd];
+        if (conn->send_queue_cnt == q_before && conn->rpos == pos_before)
+          break; /* 写不出去（EAGAIN）且没有新进展，等 EPOLLOUT */
+      }
+    }
+    for (int i = 0; i < nev; i++) {
+      int fd = evs[i].fd;
+      if (!evs[i].want_send) continue;
+      conn_t *conn = &conn_list[fd];
+      if (conn->fd != fd || conn->read_status == 1) continue;
+      send_cb(fd);
+    }
+
+    /* ---- 阶段 5：收尾（EOF / recv 出错 / 对端 RDHUP） ---- */
+    for (int i = 0; i < nev; i++) {
+      int fd = evs[i].fd;
+      if (fd == g_listen_fd) continue;
+      conn_t *conn = &conn_list[fd];
+      if (conn->fd != fd) continue;
+      if (evs[i].want_close || conn->read_status)
+        close_conn(fd);
     }
 
     if (!g_paused) {
