@@ -110,19 +110,19 @@ static int _index_resize(kvs_array_t *inst) {
 
 // 内部扩容函数
 static int array_expand(kvs_array_t *inst) {
-  if (!inst || inst->capacity == 0)
+  if (!inst || !inst->table || inst->capacity == 0)
     return -1;
 
   int new_capacity = inst->capacity * 2;
-  kvs_array_item_t *new_table =
-      malloc(new_capacity * sizeof(kvs_array_item_t));
+  /* table 里只存 key/value 指针，索引节点不指向 table 本体，
+   * 直接用 realloc 扩容并保留已有元素，省掉 memcpy + free */
+  kvs_array_item_t *new_table = (kvs_array_item_t *)realloc(
+      inst->table, (size_t)new_capacity * sizeof(kvs_array_item_t));
   if (!new_table) {
     printf("扩容内存分配失败\n");
     return -2;
   }
 
-  memcpy(new_table, inst->table, inst->total * sizeof(kvs_array_item_t));
-  free(inst->table);
   inst->table = new_table;
   inst->capacity = new_capacity;
   return 0;
