@@ -1,19 +1,4 @@
-/*
- * ============================================================================
- * Slave 同步管理模块
- *
- * 职责：
- *   1. 启动 eBPF forwarder 子进程（master 启动时调用）
- *   2. 通过 UDS 与 forwarder 通信：
- *        RESERVE / CANCEL   —— 全量同步前预约名额
- *        ADD + SCM_RIGHTS   —— RDMA 完成后把 Slave 连接的 fd 交给 forwarder
- *        QUIT               —— 退出
- *   3. 在独立线程里完成 RDMA 全量传输
- *
- * 从节点数量上限由 forwarder 维护（established + reserved < max_slaves），
- * master 不再保存 Slave fd 表；连接本身只用于让 Reactor 感知断连。
- * ============================================================================
- */
+/* Slave 同步管理：forwarder 子进程、UDS 协议、RDMA 全量传输 */
 #include "slave_manager.h"
 #include "config.h"
 #include "ebpf_forwarder.h"
@@ -42,11 +27,7 @@ static int g_forwarder_started = 0;
 static int g_uds_fd = -1;
 static pthread_mutex_t g_uds_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-/*
- * 启动 eBPF forwarder 子进程。
- * 在 master 启动时调用，保证第一次 SYNC 前 XDP 已就绪。
- * 返回：0 成功，-1 失败
- */
+/* 启动 forwarder 子进程；0 成功，-1 失败 */
 int forwarder_start(void) {
   if (g_forwarder_started)
     return 0;
@@ -104,10 +85,7 @@ static int uds_send_locked(const char *buf, size_t len) {
   return (n == (ssize_t)len) ? 0 : -1;
 }
 
-/*
- * 向 forwarder 预约一个从节点名额。
- * 返回：0=预约成功，-1=已满，-2=通信失败
- */
+/* 向 forwarder 预约名额；0 成功，-1 已满，-2 通信失败 */
 int forwarder_reserve_slot(void) {
   if (g_uds_fd < 0)
     return -2;
@@ -204,10 +182,7 @@ int forwarder_resume(void) {
   return rc;
 }
 
-/*
- * 通过 UDS 把 Slave 连接 fd 交给 forwarder（SCM_RIGHTS）。
- * 返回：0 成功，-1 失败
- */
+/* 通过 SCM_RIGHTS 把 Slave fd 交给 forwarder */
 int forwarder_send_add_slave(int slave_fd) {
   if (g_uds_fd < 0)
     return -1;
@@ -250,11 +225,7 @@ typedef struct {
   rdb_snapshot_t *snap; /* 线程接管这个引用 */
 } sync_thread_arg_t;
 
-/*
- * SYNC 后处理线程：
- *   RDMA 快照 → 等 RESTORE_DONE → 发同步表 → ADD 交给 forwarder。
- * 任何一步失败都释放预约。
- */
+/* SYNC 后处理线程：RDMA 快照 → 同步表 → 交给 forwarder */
 static void *sync_thread_func(void *arg) {
   sync_thread_arg_t *st_arg = (sync_thread_arg_t *)arg;
   int slave_fd = st_arg->slave_fd;
@@ -262,10 +233,7 @@ static void *sync_thread_func(void *arg) {
   rdb_snapshot_t *snap = st_arg->snap;
   free(st_arg);
 
-  /*
-   * 用 dup 做握手和发表：reactor 仍持有原 fd 做 RDHUP 感知，
-   * 即使从节点断开、reactor 关掉原 fd，这个 dup 也不会被 fd 复用误伤。
-   */
+  /* 用 dup 发同步表：reactor 的原 fd 只用于感知断连，不受 fd 复用影响 */
   int sfd = dup(slave_fd);
   if (sfd < 0) {
     fprintf(stderr, "[SYNC] dup slave fd failed: %s\n", strerror(errno));
@@ -301,10 +269,7 @@ static void *sync_thread_func(void *arg) {
     return NULL;
   }
 
-  /*
-   * 3. 先发追赶帧（final=0）：主线程继续跑，slave 边收边应用。
-   *    这一步覆盖 RDMA 期间积累的大部分增量。
-   */
+  /* 先发追赶帧（final=0），覆盖 RDMA 期间积累的增量 */
   uint64_t h1 = repl_current_seq();
   if (h1 < base_seq)
     h1 = base_seq;
@@ -315,13 +280,7 @@ static void *sync_thread_func(void *arg) {
     return NULL;
   }
 
-  /*
-   * 4. 暂停主线程，固定 H2，然后 HOLD forwarder。
-   *    暂停后不再有新写执行，最终帧 (h1, h2] 就是完整残余。
-   *    HOLD 放在暂停之后：避免把已进表的命令再缓冲一遍（重复）。
-   *    注意：pause ack 到 HOLD 之间抓到的命令会漏给新 slave，
-   *    这个窗口只有一次 UDS 往返，属于已知的残余窗口。
-   */
+  /* 暂停主线程固定 H2 后 HOLD forwarder；pause 到 HOLD 之间有已知微小窗口 */
   if (reactor_pause(2000) != 0) {
     fprintf(stderr, "[SYNC] reactor pause failed for fd=%d\n", slave_fd);
     close(sfd);
@@ -351,10 +310,7 @@ static void *sync_thread_func(void *arg) {
   }
   close(sfd);
 
-  /*
-   * 5. 交接：表已经在 socket 里；ADD 后 forwarder 才能写，
-   *    RESUME 先 flush 暂停期间缓存（post-H2），再恢复主线程。
-   */
+  /* 交接：ADD 后 forwarder 才能写，RESUME 先 flush 暂停期间缓存 */
   if (forwarder_send_add_slave(slave_fd) != 0) {
     fprintf(stderr, "[SYNC] Failed to send slave fd=%d to forwarder\n", slave_fd);
     forwarder_resume();
@@ -369,11 +325,7 @@ static void *sync_thread_func(void *arg) {
   return NULL;
 }
 
-/*
- * 启动 Slave 同步（在独立线程中执行 RDMA 传输）。
- * 供 kvstore.c 的 SYNC case 调用；snap 的引用转交给本函数。
- * 返回：0 成功，-1 失败（失败时已 put snap）
- */
+/* 启动 Slave 同步线程；snap 引用转交本函数，失败时由本函数 put */
 int slave_start_sync(int slave_fd, rdb_snapshot_t *snap, uint64_t base_seq) {
   sync_thread_arg_t *st_arg =
       (sync_thread_arg_t *)malloc(sizeof(sync_thread_arg_t));
@@ -404,11 +356,7 @@ int slave_start_sync(int slave_fd, rdb_snapshot_t *snap, uint64_t base_seq) {
  * 信号处理：通知 forwarder 退出并等待
  */
 void slave_manager_shutdown(void) {
-  /*
-   * 这里不拿 g_uds_mutex：信号可能打断正在持有该锁的 RESERVE/ADD，
-   * 在信号处理里再去 lock 会死锁。QUIT 是 SEQPACKET 上的单条消息，
-   * 即使和别的消息交错也不会破坏协议。
-   */
+  /* 信号处理里不能拿 g_uds_mutex，避免打断持锁的 RESERVE/ADD 造成死锁 */
   if (g_uds_fd >= 0)
     send(g_uds_fd, "QUIT", 4, MSG_NOSIGNAL);
 

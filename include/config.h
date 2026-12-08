@@ -45,11 +45,7 @@ typedef struct {
 // 全局配置变量（替代宏，程序中直接使用）
 extern KvConfig g_config;
 
-/**
- * @brief 加载并解析配置文件
- * @param config_path 配置文件路径（如 "./kvstore.conf"）
- * @return 0成功，-1失败
- */
+/* 加载并解析配置文件；返回 0 成功，-1 失败 */
 int load_config(const char *config_path);
 
 #endif // CONFIG_H

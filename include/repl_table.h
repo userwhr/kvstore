@@ -1,21 +1,7 @@
 #ifndef REPL_TABLE_H
 #define REPL_TABLE_H
 
-/*
- * ============================================================================
- * 同步表（replication table）线上格式
- *
- * 全量同步完成后，master 把 backlog 里 (base_seq, last_seq] 区间的命令
- * 通过同一条 TCP 连接发给从节点。格式：
- *
- *   repl_table_hdr_t   (magic/version/base_seq/last_seq/count)
- *   count × [u32 len + len 字节命令]
- *   repl_table_end_t   (magic/last_seq)
- *
- * 命令字节就是 RESP 原始请求（BLPOP 已改写为 LPOP），从节点按序应用。
- * 两边都是本机/同架构，字段用本机字节序；跨架构再考虑 hton。
- * ============================================================================
- */
+/* 同步表线上格式：头部 + count 条 RESP 命令 + 尾部（本机字节序） */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -51,28 +37,18 @@ typedef struct __attribute__((packed)) {
 int repl_send_all(int fd, const void *buf, size_t len, int timeout_ms);
 int repl_recv_all(int fd, void *buf, size_t len, int timeout_ms);
 
-/*
- * 发送 (base_seq, last_seq] 区间的 backlog 条目。
- * 区间为空（last_seq == base_seq）时只发头尾。
- * backlog 条目已被覆盖时返回 -1，调用方应中止本次同步。
- */
+/* 发送 (base_seq, last_seq] 的 backlog；条目被覆盖时返回 -1 */
 int repl_table_send(int fd, uint64_t base_seq, uint64_t last_seq,
                     int timeout_ms);
 
-/*
- * 发送一帧；(base_seq, last_seq] 为本帧条目。
- * final=0 时从节点应用后继续等下一帧；final=1 表示同步表结束。
- */
+/* 发送一帧；final=1 表示同步表结束 */
 int repl_table_send_frame(int fd, uint64_t base_seq, uint64_t last_seq,
                           int final, int timeout_ms);
 
 /* 接收完成后回调；返回 0 继续，非 0 视为失败 */
 typedef int (*repl_apply_fn)(const char *blob, size_t len, void *ctx);
 
-/*
- * 接收一整张表，校验头尾后调用 apply(blob, len, ctx)。
- * 返回 0 成功，-1 失败（格式错误/超时/回调失败）。
- */
+/* 接收整张表，校验后调用 apply()；返回 0 成功，-1 失败 */
 int repl_table_recv_apply(int fd, repl_apply_fn apply, void *ctx,
                           int timeout_ms);
 

@@ -18,7 +18,7 @@ typedef struct hashnode_s {
 
 typedef struct hashtable_s {
 
-  hashnode_t **nodes; //* change **,
+  hashnode_t **nodes; // 桶数组
 
   int max_slots;
   int count;

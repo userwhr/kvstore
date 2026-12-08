@@ -39,12 +39,7 @@ typedef struct {
   uint8_t pad;
 } resp_cmd_t;
 
-/*
- * 批量解析器。调用方提供 cmds/toks/arena 三块固定内存，解析过程零 malloc，
- * 因此可以在 IO 线程里并发调用（每个线程一份 ctx 即可）。
- * 解析是"追加"语义：ncmds/ntok/arena_used 会累加，便于一个 worker 一轮
- * 处理多个连接时把各自的结果都保留下来；下一轮开始前调用 respBatchReset。
- */
+/* 批量解析：调用方提供固定 cmds/toks/arena，零 malloc，可多线程并发 */
 typedef struct {
   resp_cmd_t *cmds;
   int max_cmds;

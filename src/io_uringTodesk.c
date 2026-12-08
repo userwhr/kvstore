@@ -16,15 +16,7 @@ int uringInit(void) {
   return 0;
 }
 
-/**
- * @brief 【外部核心调用】异步写文件（fd 作为第一个参数）
- * @param fd: 目标文件描述符（必传）
- * @param buf: 数据缓冲区
- * @param len: 数据长度
- * @param offset: 文件偏移量
- * @param cb: 完成回调
- * @param userData: 回调自定义数据
- */
+/* 异步写文件；buf 由完成回调负责释放 */
 int uringAsyncWrite(int fd, void *buf, size_t len, off_t offset, asyncIoCb_t cb,
                     void *userData) {
   if (!gInited)

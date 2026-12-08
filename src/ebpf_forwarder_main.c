@@ -1,17 +1,4 @@
-/*
- * ============================================================================
- * eBPF 增量同步转发程序（独立可执行文件）
- *
- * 用法：ebpf_forwarder_main <uds_fd> [interface_name]
- *
- * 功能：
- *   1. 加载 ebpf_inc_sync.o 到指定网卡
- *   2. 创建 perf buffer，接收 eBPF 上报的写命令
- *   3. 通过 UDS 接收 slave fd，将写命令扇出转发给所有 Slave
- *
- * 此文件编译为独立可执行文件，由主程序通过 fork+exec 启动
- * ============================================================================
- */
+/* eBPF 增量同步转发程序入口（由主程序 fork+exec 启动） */
 #include "config.h"
 #include "ebpf_forwarder.h"
 #include <signal.h>

@@ -71,12 +71,7 @@ static void _index_update(array_index_node_t **index, int size,
     node->idx = new_idx;
 }
 
-/*
- * 索引扩容：桶数翻倍并 rehash 全部节点。
- * 原实现固定 1024 个桶，10 万个 key 时平均链长接近 100，
- * 每次 GET/SET 都退化成链表线性扫描，是随机 keyspace 下的主要瓶颈。
- * 上限 2^22 个桶（约 1M key 时链长仍为常数级）。
- */
+/* 索引扩容：桶数翻倍并 rehash（原固定 1024 桶在 10 万 key 时链长约 100） */
 #define ARRAY_INDEX_MAX_SIZE (1 << 22)
 
 static int _index_resize(kvs_array_t *inst) {

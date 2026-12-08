@@ -1,37 +1,4 @@
-/*
- * ============================================================================
- * RDMA 主从同步实现（参照 testrdma 架构重写）
- * ============================================================================
- *
- * 【架构说明】
- * 参照 testrdma/test_server.c 和 testrdma/test_client.c 的架构，
- * 关键区别在于 QP 必须在 rdma_accept/rdma_connect 之前创建。
- *
- * Master 端流程（类似 test_server.c）:
- *   1. 创建 event_channel + listen_id
- *   2. rdma_bind_addr + rdma_listen
- *   3. 等待 CONNECT_REQUEST 事件
- *   4. 分配 PD、CQ，创建 QP（关键：在 accept 之前）
- *   5. 注册 MR
- *   6. rdma_accept（带 conn_param）
- *   7. 等待 ESTABLISHED 事件
- *   8. POST RECV -> 等待客户端数据 -> SEND 响应
- *
- * Slave 端流程（类似 test_client.c）:
- *   1. 创建 event_channel + cm_id
- *   2. rdma_resolve_addr -> 等待 ADDR_RESOLVED
- *   3. rdma_resolve_route -> 等待 ROUTE_RESOLVED
- *   4. 分配 PD、CQ，创建 QP（关键：在 connect 之前）
- *   5. 注册 MR
- *   6. rdma_connect（带 conn_param）
- *   7. 等待 ESTABLISHED 事件
- *   8. SEND 数据 -> POST RECV 接收响应
- *
- * 同步锁机制:
- *   - g_syncing = 1: Master 阻止所有写操作
- *   - g_syncing = 0: 正常模式
- * ============================================================================
- */
+/* RDMA 主从同步：Master 监听并发送，Slave 连接并接收 */
 
 #include "rdma_replication.h"
 #include <arpa/inet.h>
@@ -57,19 +24,12 @@
 
 // ====================== 全局变量 ======================
 
-/*
- * 全局同步标志
- * 0: 正常模式，允许写操作
- * 1: SYNC 进行中，阻止所有写操作
- */
+/* g_syncing：1 = SYNC 进行中，阻止写操作；0 = 正常 */
 volatile int g_syncing = 0;
 
 // ====================== 内部数据结构 ======================
 
-/*
- * RDMA 上下文结构体
- * 封装了一次 RDMA 连接所需的所有资源
- */
+/* RDMA 连接上下文（一次连接所需的所有资源） */
 typedef struct rdma_context {
   struct ibv_pd *pd;
   struct ibv_comp_channel *comp_channel;
@@ -81,10 +41,7 @@ typedef struct rdma_context {
 
 // ====================== 连接参数构建 ======================
 
-/*
- * 构建 RDMA 连接参数（rxe 优化）
- * 参照 testrdma/common.h 中的 build_conn_param
- */
+/* 构建 RDMA 连接参数（rxe 优化） */
 static void build_conn_param(struct rdma_conn_param *param) {
   memset(param, 0, sizeof(*param));
   param->responder_resources = 1;
@@ -128,10 +85,7 @@ static void rdma_context_destroy(rdma_context_t *ctx) {
   memset(ctx, 0, sizeof(rdma_context_t));
 }
 
-/*
- * 分配 RDMA 资源（PD, CQ, Comp Channel, MR）
- * 在 QP 创建之前调用
- */
+/* 分配 PD/CQ/CompChannel/MR，须在创建 QP 前调用 */
 static int rdma_alloc_resources(rdma_context_t *ctx,
                                 struct ibv_context *verbs) {
   /* 分配保护域 */
@@ -173,10 +127,7 @@ static int rdma_alloc_resources(rdma_context_t *ctx,
   return 0;
 }
 
-/*
- * 等待指定数量的 RDMA 完成事件
- * 参照 testrdma 使用轮询方式（更简单可靠）
- */
+/* 轮询等待指定数量的 RDMA 完成事件 */
 static int rdma_wait_completions(rdma_context_t *ctx, int num_completions) {
   struct ibv_wc wc;
   int completed = 0;
@@ -224,11 +175,7 @@ static int rdma_wait_completions(rdma_context_t *ctx, int num_completions) {
   return 0;
 }
 
-/*
- * 等待一个 RDMA CM 事件并检查类型。
- * 加超时：从节点在 +OK 之后可能根本没来连 RDMA（进程退出/网络问题），
- * 没有超时会让 sync 线程永久挂住，并一直占着预约名额。
- */
+/* 等待 RDMA CM 事件；带超时，避免从节点失联时 sync 线程永久挂住 */
 #define RDMA_CM_WAIT_TIMEOUT_MS 10000
 
 static int rdma_wait_cm_event(struct rdma_event_channel *channel,
@@ -262,10 +209,7 @@ static int rdma_wait_cm_event(struct rdma_event_channel *channel,
   return 0;
 }
 
-/*
- * 手动关联 verbs 设备（SoftRoCE 兼容）
- * 优先选择 rxe0 设备
- */
+/* 手动关联 verbs 设备（SoftRoCE 兼容，优先 rxe0） */
 static struct ibv_context *rdma_attach_device(void) {
   int num_devices = 0;
   struct ibv_device **dev_list = ibv_get_device_list(&num_devices);
@@ -299,21 +243,7 @@ static struct ibv_context *rdma_attach_device(void) {
 
 // ====================== Master 端实现 ======================
 
-/*
- * Master 端：通过 RDMA 发送文件内容给 Slave
- *
- * 参照 testrdma/test_server.c 的架构：
- *   1. 打开文件，获取大小
- *   2. 创建 event_channel + listen_id
- *   3. rdma_bind_addr + rdma_listen
- *   4. 等待 CONNECT_REQUEST
- *   5. 分配 PD/CQ/CompChannel/MR（在 accept 之前）
- *   6. 创建 QP（关键：在 accept 之前）
- *   7. rdma_accept（带 conn_param）
- *   8. 等待 ESTABLISHED
- *   9. POST RECV 等待 Slave 发送数据
- *   10. 收到数据后，SEND 文件内容给 Slave
- */
+/* Master：通过 RDMA 发送文件内容给 Slave */
 int rdma_master_send_file(const char *file_path, int rdma_port) {
   struct rdma_event_channel *cm_channel = NULL;
   struct rdma_cm_id *listen_id = NULL;
@@ -568,20 +498,7 @@ cleanup:
 
 // ====================== Slave 端实现 ======================
 
-/*
- * Slave 端：通过 RDMA 从 Master 接收文件数据到内存缓冲区
- *
- * 参照 testrdma/test_client.c 的架构：
- *   1. 创建 event_channel + cm_id
- *   2. rdma_resolve_addr -> 等待 ADDR_RESOLVED
- *   3. rdma_resolve_route -> 等待 ROUTE_RESOLVED
- *   4. 分配 PD/CQ/CompChannel/MR（在 connect 之前）
- *   5. 创建 QP（关键：在 connect 之前）
- *   6. rdma_connect（带 conn_param）
- *   7. 等待 ESTABLISHED
- *   8. SEND 请求给 Master
- *   9. 接收文件大小 + 分块接收文件内容
- */
+/* Slave：通过 RDMA 接收文件数据到内存缓冲区 */
 int rdma_slave_recv_file(const char *server_ip, int rdma_port, char **out_buf,
                          size_t *out_size) {
   struct rdma_event_channel *cm_channel = NULL;
@@ -831,25 +748,7 @@ cleanup:
 
 // ====================== Master 端：直接发送内存数据 ======================
 
-/*
- * Master 端：通过 RDMA 直接发送内存缓冲区数据给 Slave
- *
- * 与 rdma_master_send_file 的区别：
- *   - 不打开文件，直接从内存缓冲区 data 中读取数据发送
- *   - data_size 指定数据大小
- *   - 适用于 rdb_snapshot_t 这类已冻结、可被多个异步使用者共享的内存快照
- *
- * 流程（同 testrdma/test_server.c 架构）:
- *   1. 创建 event_channel + listen_id
- *   2. rdma_bind_addr + rdma_listen
- *   3. 等待 CONNECT_REQUEST
- *   4. 分配 PD/CQ/CompChannel/MR
- *   5. 创建 QP（关键：在 accept 之前）
- *   6. rdma_accept（带 conn_param）
- *   7. 等待 ESTABLISHED
- *   8. POST RECV 等待 Slave 请求
- *   9. 收到请求后，SEND 内存数据给 Slave
- */
+/* Master：通过 RDMA 直接发送内存缓冲区（适用于冻结的 rdb 快照） */
 int rdma_master_send_mem(const void *data, size_t data_size, int rdma_port) {
   struct rdma_event_channel *cm_channel = NULL;
   struct rdma_cm_id *listen_id = NULL;
@@ -1131,20 +1030,7 @@ void *rdma_master_send_file_thread(void *arg) {
 
 // ====================== Master 端：等待 Slave 连接并同步 ======================
 
-/*
- * Master 端：等待 Slave 通过 TCP 连接并发送 SYNC 命令，
- * 然后通过 RDMA 传输内存数据给 Slave
- *
- * 流程：
- *   1. 如果 listen_fd < 0，自己创建 TCP listen socket 并绑定 tcp_port
- *   2. 在 listen_fd 上 accept 等待 Slave 连接
- *   3. 接收 Slave 的 SYNC 命令，回复 +OK
- *   4. 通过 RDMA 发送内存数据给 Slave
- *   5. 返回 Slave 的 TCP 连接 fd（用于后续 eBPF 增量同步）
- *
- * 注意：如果传入有效的 listen_fd，调用者负责关闭它；
- *       如果 listen_fd < 0，函数内部创建并关闭。
- */
+/* Master：等待 Slave 的 SYNC，RDMA 发送内存数据；传入的 listen_fd 由调用方关闭 */
 int rdma_master_wait_slave_and_sync(const void *data, size_t data_size,
                                     int listen_fd, int rdma_port, int *slave_fd) {
   int internal_listen_fd = -1;

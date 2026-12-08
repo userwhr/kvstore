@@ -1,19 +1,7 @@
 #ifndef __THREAD_POOL_H__
 #define __THREAD_POOL_H__
 
-/*
- * 固定大小的 fork-join 线程池（非通用任务队列）。
- *
- * 设计目标（对应 Redis 6 的 io-threads 模型）：
- *   - 任务按 worker 下标静态分片（stride 方式），每次派发不分配任何内存；
- *   - 主线程自己也是 worker 0，与后台 worker 一起干活，最后等待全部完成；
- *   - 空闲时 worker 先短暂自旋，再睡眠在条件变量上，兼顾延迟与空转占用。
- *
- * 用法：
- *   tp_pool_t *p = tp_create(3);        // 3 个后台线程
- *   tp_run(p, task_fn, ctx);            // task_fn(ctx, 0..3) 全部返回后 tp_run 返回
- *   tp_destroy(p);
- */
+/* 固定大小 fork-join 线程池：按 worker 静态分片，热路径零分配 */
 
 #include <stdint.h>
 
@@ -31,10 +19,7 @@ void tp_destroy(tp_pool_t *pool);
 /* 后台 worker 数量（不含调用者）。 */
 int tp_worker_count(const tp_pool_t *pool);
 
-/*
- * 执行一轮并行任务：调用者执行 fn(ctx, 0)，后台 worker 执行 fn(ctx, 1..n)，
- * 全部完成后返回 0。返回后可以安全修改/释放 ctx 指向的数据。
- */
+/* 一轮并行任务：主线程跑 worker 0，全部完成后返回 */
 int tp_run(tp_pool_t *pool, tp_task_fn fn, void *ctx);
 
 #endif /* __THREAD_POOL_H__ */

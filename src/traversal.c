@@ -329,11 +329,7 @@ static void rdb_buf_kv(RdbBuf *buf, const char *key, const char *value) {
   rdb_buf_write(buf, value, vlen);
 }
 
-/*
- * 写入一条列表（FEAT-001）：
- *   [4B klen][4B 元素个数][key][4B elen][elem bytes] × 元素个数
- * 元素按 head → tail 顺序写入，恢复时用 RPUSH 追加即可保持顺序。
- */
+/* 写一条 list：[klen][count][key][elen][elem]...，head→tail 顺序 */
 static void rdb_buf_list_entry(const char *key, const kvs_list_t *list,
                                void *ctx) {
   RdbBuf *buf = (RdbBuf *)ctx;

@@ -21,10 +21,7 @@ volatile int g_shutdown_requested = 0;
 /* RDB io_uring 写入完成标志（由 rdb_write_callback 设置） */
 volatile int g_rdb_write_done = 0;
 
-/*
- * 信号处理函数
- * 捕获 SIGINT/SIGTERM，设置退出标志，清理资源后退出
- */
+/* 捕获 SIGINT/SIGTERM：落盘、清理后退出 */
 static void signal_handler(int sig) {
   printf("\n[Main] Caught signal %d, cleaning up...\n", sig);
 

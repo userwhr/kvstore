@@ -1,15 +1,4 @@
-/*
- * ============================================================================
- * eBPF 增量同步转发程序（用户态守护进程）
- *
- * 功能：
- *   1. 加载 ebpf_inc_sync.o 到指定网卡
- *   2. 创建 perf buffer，接收 eBPF 上报的写命令
- *   3. 将写命令扇出转发给所有已注册的 Slave
- *
- * 支持一对多模式：动态添加/移除 Slave fd
- * ============================================================================
- */
+/* eBPF 增量同步转发守护进程：加载 XDP、收 perf buffer、扇出给 Slave */
 #include "ebpf_forwarder.h"
 #include "config.h"
 #include "kvstore.h"
@@ -46,10 +35,7 @@ static int forwarder_slave_count = 0;
 static int forwarder_reserved = 0; /* 已预约、尚未 ADD 的名额 */
 static int forwarder_max_slaves = FORWARDER_MAX_SLAVES;
 
-/*
- * 添加 Slave fd 到 forwarder 的转发列表
- * 返回：0 成功，-1 列表已满，-2 已存在
- */
+/* 添加 Slave fd 到转发列表；0 成功，-1 列表满，-2 已存在 */
 int ebpf_forwarder_add_slave(int slave_fd) {
   /* 检查是否已存在 */
   for (int i = 0; i < FORWARDER_MAX_SLAVES; i++) {
@@ -75,11 +61,7 @@ int ebpf_forwarder_add_slave(int slave_fd) {
   return -1;
 }
 
-/*
- * 从 forwarder 的转发列表移除 Slave fd。
- * forwarder 持有的是一个独立的 fd 引用（SCM_RIGHTS 复制而来），
- * 移除时必须自己 close，否则连接会一直停在 CLOSE_WAIT。
- */
+/* 移除 Slave fd；forwarder 持有的 fd 副本要自己 close，否则 CLOSE_WAIT */
 void ebpf_forwarder_remove_slave(int slave_fd) {
   for (int i = 0; i < FORWARDER_MAX_SLAVES; i++) {
     if (forwarder_slaves[i] == slave_fd) {
@@ -102,10 +84,7 @@ static void forwarder_slaves_init(void) {
   forwarder_slave_count = 0;
 }
 
-/*
- * 非阻塞 drain 单个 slave 的 TCP 读缓冲区
- * 返回值：0=正常, -1=slave 断连
- */
+/* 非阻塞 drain 单个 slave 的 TCP 读缓冲；0 正常，-1 断连 */
 static int drain_one_slave(int fd) {
   if (fd < 0)
     return -1;
@@ -144,12 +123,7 @@ static const char *write_cmds[] = {
     "lpush", "rpush", "lpop", "rpop",  "blpop",  "brpop",
 };
 #define WRITE_CMD_COUNT (sizeof(write_cmds) / sizeof(write_cmds[0]))
-/*
- * 检查 RESP 缓冲区中是否有完整的命令
- * 返回完整命令的长度，0 表示不完整
- *
- * RESP 格式：*N\r\n$len1\r\narg1\r\n$len2\r\narg2\r\n...
- */
+/* 返回缓冲区中第一条完整 RESP 命令的长度，0 表示不完整 */
 static int check_resp_complete(const char *buf, int len) {
   const char *p = buf;
   const char *end = buf + len;
@@ -193,10 +167,7 @@ static int check_resp_complete(const char *buf, int len) {
 
   return p - buf; /* 返回完整命令的长度 */
 }
-/*
- * 判断 RESP 命令是否为写指令
- * 从已解析的完整 RESP 数据中提取第一个参数（命令名）进行匹配
- */
+/* 判断 RESP 命令是否为写指令（取第一个参数匹配） */
 static int is_write_command(const char *buf, int len) {
   const char *p = buf;
   const char *end = buf + len;
@@ -320,20 +291,9 @@ static void forwarder_pending_flush(void) {
   forwarder_pending_len = 0;
 }
 
-/*
- * 检查 RESP 缓冲区中是否有完整的命令
- * 返回完整命令的长度，0 表示不完整
- *
- * RESP 格式：*N\r\n$len1\r\narg1\r\n$len2\r\narg2\r\n...
- */
+/* 返回缓冲区中第一条完整 RESP 命令的长度，0 表示不完整 */
 
-/*
- * perf_event 回调函数
- * 当 eBPF 程序通过 bpf_perf_event_output 上报数据时，此函数被调用
- *
- * TCP 可能分段发送，需要缓冲后按 RESP 协议切分完整命令再转发。
- * 使用全局 g_slave_fd（在 reactor.c 中定义）将写命令转发给 Slave。
- */
+/* perf_event 回调：按 RESP 切分完整命令后转发给 Slave */
 void perf_event_handler(void *ctx, int cpu, void *data, __u32 data_size) {
   if (data_size <= 0)
     return;
@@ -377,10 +337,7 @@ void perf_event_handler(void *ctx, int cpu, void *data, __u32 data_size) {
         }
         continue;
       } else {
-        // ==============================
-        // ✅ 关键修复：没找到 *，说明是半包
-        // ✅ 不丢数据，直接退出等下一段
-        // ==============================
+        // 半包：没找到 *，不丢数据，等下一段
         break;
       }
     }
@@ -617,10 +574,7 @@ static void flush_resp_buf(void) {
   }
 }
 
-/*
- * 处理一条 UDS 消息（预约 / 接收 slave fd / 退出）
- * 返回：1=处理了一条, 0=没有待处理消息, -1=收到 QUIT 或连接断开
- */
+/* 处理一条 UDS 消息；1 处理了一条，0 无消息，-1 QUIT/断开 */
 static int handle_uds_message(int uds_fd) {
   char buf[64];
   struct msghdr msg = {0};
