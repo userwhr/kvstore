@@ -31,6 +31,11 @@ int start_master(void) {
     struct timeval rdb_start, rdb_end;
     gettimeofday(&rdb_start, NULL);
     int ret = snapshot_restore_from_mmap(kvs_log);
+    if (ret != 0) {
+      fprintf(stderr, "[Master] RDB load failed, abort");
+      fputc(10, stderr);
+      exit(EXIT_FAILURE);
+    }
     gettimeofday(&rdb_end, NULL);
 
     double rdb_time_ms = (rdb_end.tv_sec - rdb_start.tv_sec) * 1000.0 +
