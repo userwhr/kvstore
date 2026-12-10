@@ -1,12 +1,5 @@
-/*
- * RocksDB 持久化实现：按 key 保存最终状态，替代 AOF 命令日志
- *
- * key 编码：type(1B) | klen(2B, BE) | key | [pos(8B, BE)]
- *   type = 1 array / 2 rbtree / 3 hash / 4 skiplist / 5 list
- *   list 的 meta 是 type|klen|key（value = 24B: head/tail/len 小端），
- *   元素是 type|klen|key|pos（value = 元素原始字节）。
- *   pos 用 (uint64_t)pos + 2^63 大端编码，字典序 == 列表顺序（head -> tail）。
- */
+/* RocksDB 状态持久化：写路径存最终状态，启动时全量重建内存。
+ * List 的 meta 存 head/tail/len，元素按 pos 大端编码，字典序即 head→tail。 */
 #define _GNU_SOURCE
 #include "kvs_rocksdb.h"
 #include "config.h"
@@ -30,8 +23,8 @@ static char g_kbuf[3 + 65536];
 static char g_ebuf[3 + 65536 + 8];
 
 typedef struct {
-  int64_t head; /* 头元素位置 */
-  int64_t tail; /* 尾元素位置 */
+  int64_t head;
+  int64_t tail;
   uint64_t len;
 } list_meta_t;
 
@@ -112,7 +105,7 @@ int kvs_rocks_init(void) {
 
   g_opts = rocksdb_options_create();
   rocksdb_options_set_create_if_missing(g_opts, 1);
-  /* 4 vCPU 小机器：限制后台 compaction 线程，避免抢事件循环的 CPU */
+  /* 限制后台 compaction 线程，避免抢主循环 CPU */
   rocksdb_options_set_max_background_jobs(g_opts, 2);
   rocksdb_options_set_write_buffer_size(g_opts, 64 << 20);
   rocksdb_options_set_max_write_buffer_number(g_opts, 3);
@@ -312,8 +305,7 @@ int kvs_rocks_flushall(void) {
 
 void kvs_rocks_compact(void) {
   if (!g_enabled) return;
-  /* 阻塞调用：把 memtable flush 成 SST，并合并各层、丢掉被覆盖的旧版本。
-   * 数据量小（几十 MB）时耗时很短；SAVE 本身就是重量级命令，可接受。 */
+  /* 阻塞：flush memtable 并合并，回收旧版本 */
   rocksdb_compact_range(g_db, NULL, 0, NULL, 0);
 }
 
@@ -335,10 +327,9 @@ int kvs_rocks_take_error(void) {
   return f;
 }
 
-/* ============================ 启动恢复 ============================ */
+/* ---------- 启动恢复 ---------- */
 
-/* 遍历期间按 key 前缀顺序：list 的 meta 在元素之前，元素按 pos 升序，
- * 所以直接对每个元素 RPUSH 就能还原列表顺序。 */
+/* list 元素按 pos 升序排列，直接 RPUSH 即可还原顺序 */
 int kvs_rocks_load_all(void) {
   if (!g_enabled) return 0;
 
