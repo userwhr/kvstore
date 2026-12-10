@@ -8,6 +8,10 @@
 #define RDB_MAGIC "KVSRDB\0\0"
 #define RDB_MAGIC_LEN 8
 #define RDB_HEADER_SIZE 16
+/* 版本字段：magic 之后的 u32 */
+#define RDB_VERSION_OFFSET 8
+#define RDB_FLAGS_OFFSET 12
+#define RDB_VERSION_CURRENT 1
 
 /* 小端读写，避免未对齐访问 */
 static inline uint32_t rdb_get_u32(const void *p) {

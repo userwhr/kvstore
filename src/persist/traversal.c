@@ -339,11 +339,13 @@ rdb_snapshot_t *rdb_snapshot_build(void) {
     return NULL;
   }
 
-  /* 文件头：magic + 8 字节保留区 */
+  /* 文件头：magic + version + flags */
   if (rdb_buf_ensure(&buf, RDB_HEADER_SIZE) == 0) {
     rdb_buf_write(&buf, RDB_MAGIC, RDB_MAGIC_LEN);
-    char reserved[8] = {0};
-    rdb_buf_write(&buf, reserved, sizeof(reserved));
+    char rest[8] = {0};
+    rdb_put_u32(rest, RDB_VERSION_CURRENT);
+    rdb_put_u32(rest + 4, 0); /* flags */
+    rdb_buf_write(&buf, rest, sizeof(rest));
   }
 
   // 红黑树
