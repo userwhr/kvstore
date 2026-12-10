@@ -8,7 +8,7 @@ LINK =$(BUILD)array.o $(BUILD)reactor.o $(BUILD)rbtree.o \
 	$(BUILD)traversal.o $(BUILD)config.o $(BUILD)rdma_replication.o \
 	$(BUILD)master_service.o $(BUILD)slave_service.o $(BUILD)ebpf_forwarder.o \
 	$(BUILD)slave_manager.o $(BUILD)repl_backlog.o $(BUILD)repl_table.o \
-	$(BUILD)thread_pool.o
+	$(BUILD)thread_pool.o $(BUILD)kvs_rocksdb.o
 RDMA_LIBS = -libverbs -lrdmacm
 THREAD_LIBS = -lpthread
 Jemalloc = -ljemalloc
@@ -21,13 +21,13 @@ BPF_HEADERS = -I/usr/include/x86_64-linux-gnu
 EBPF_LIBS = -lbpf -lelf -lz
 
 kvstore:compile ebpf
-	$(CC) main.c $(LINK) -I ./include/ -luring $(RDMA_LIBS) $(THREAD_LIBS) $(EBPF_LIBS) $(Jemalloc) -o kvstore
+	$(CC) main.c $(LINK) -I ./include/ -luring $(RDMA_LIBS) $(THREAD_LIBS) $(EBPF_LIBS) $(Jemalloc) -lrocksdb -o kvstore
 debug:compile_debug ebpf
-	$(CC) -g main.c $(LINK) -I ./include/ -luring $(RDMA_LIBS) $(THREAD_LIBS) $(EBPF_LIBS) $(Jemalloc) -o debug
+	$(CC) -g main.c $(LINK) -I ./include/ -luring $(RDMA_LIBS) $(THREAD_LIBS) $(EBPF_LIBS) $(Jemalloc) -lrocksdb -o debug
 slave:compile
-	$(CC) main.c $(LINK) -I ./include/ -luring $(RDMA_LIBS) $(THREAD_LIBS) $(EBPF_LIBS) $(Jemalloc) -o slave
+	$(CC) main.c $(LINK) -I ./include/ -luring $(RDMA_LIBS) $(THREAD_LIBS) $(EBPF_LIBS) $(Jemalloc) -lrocksdb -o slave
 nojemalloc:compile_nojemalloc ebpf
-	$(CC) main.c $(LINK) -I ./include/ -luring $(RDMA_LIBS) $(THREAD_LIBS) $(EBPF_LIBS) -o noje
+	$(CC) main.c $(LINK) -I ./include/ -luring $(RDMA_LIBS) $(THREAD_LIBS) $(EBPF_LIBS) -lrocksdb -o noje
 test:
 	gcc -O2 hiredis_test.c -o kv_client -lhiredis -lpthread
 bench:
@@ -99,7 +99,8 @@ compile:
 	gcc -O2 -DUSE_JEMALLOC -c $(SRC)repl_backlog.c -o $(BUILD)repl_backlog.o -I $(Include_path) && \
 	gcc -O2 -DUSE_JEMALLOC -c $(SRC)repl_table.c -o $(BUILD)repl_table.o -I $(Include_path) && \
 	gcc -O2 -DUSE_JEMALLOC -c $(SRC)slave_manager.c -o $(BUILD)slave_manager.o -I $(Include_path) && \
-	gcc -O2 -DUSE_JEMALLOC -c $(SRC)thread_pool.c -o $(BUILD)thread_pool.o -I $(Include_path)
+	gcc -O2 -DUSE_JEMALLOC -c $(SRC)thread_pool.c -o $(BUILD)thread_pool.o -I $(Include_path) && \
+	gcc -O2 -DUSE_JEMALLOC -c $(SRC)kvs_rocksdb.c -o $(BUILD)kvs_rocksdb.o -I $(Include_path)
 
 compile_debug:
 	gcc -O2 -g -DUSE_JEMALLOC -c $(SRC)array.c -o $(BUILD)array.o -I $(Include_path) && \
@@ -123,7 +124,8 @@ compile_debug:
 	gcc -O2 -g -DUSE_JEMALLOC -c $(SRC)repl_backlog.c -o $(BUILD)repl_backlog.o -I $(Include_path) && \
 	gcc -O2 -g -DUSE_JEMALLOC -c $(SRC)repl_table.c -o $(BUILD)repl_table.o -I $(Include_path) && \
 	gcc -O2 -g -DUSE_JEMALLOC -c $(SRC)slave_manager.c -o $(BUILD)slave_manager.o -I $(Include_path) && \
-	gcc -O2 -g -DUSE_JEMALLOC -c $(SRC)thread_pool.c -o $(BUILD)thread_pool.o -I $(Include_path)
+	gcc -O2 -g -DUSE_JEMALLOC -c $(SRC)thread_pool.c -o $(BUILD)thread_pool.o -I $(Include_path) && \
+	gcc -O2 -g -DUSE_JEMALLOC -c $(SRC)kvs_rocksdb.c -o $(BUILD)kvs_rocksdb.o -I $(Include_path)
 
 clean:
 	rm -f kvstore debug noje kv_client test/benchmark
@@ -153,4 +155,5 @@ compile_nojemalloc:
 	gcc -O2 -c $(SRC)repl_backlog.c -o $(BUILD)repl_backlog.o -I $(Include_path) && \
 	gcc -O2 -c $(SRC)repl_table.c -o $(BUILD)repl_table.o -I $(Include_path) && \
 	gcc -O2 -c $(SRC)slave_manager.c -o $(BUILD)slave_manager.o -I $(Include_path) && \
-	gcc -O2 -c $(SRC)thread_pool.c -o $(BUILD)thread_pool.o -I $(Include_path)
+	gcc -O2 -c $(SRC)thread_pool.c -o $(BUILD)thread_pool.o -I $(Include_path) && \
+	gcc -O2 -c $(SRC)kvs_rocksdb.c -o $(BUILD)kvs_rocksdb.o -I $(Include_path)
