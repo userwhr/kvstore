@@ -101,7 +101,13 @@ int start_slave(void) {
   fc.file_data = rdma_data;
   fc.file_size = rdma_size;
 
-  snapshot_restore_from_mmap(&fc);
+  if (snapshot_restore_from_mmap(&fc) != 0) {
+    fprintf(stderr, "[Slave] full snapshot invalid, abort sync");
+    fputc(10, stderr);
+    free(rdma_data);
+    close(sockfd);
+    return -1;
+  }
   free(rdma_data);
   rdma_data = NULL;
 
