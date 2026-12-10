@@ -1,6 +1,7 @@
 #include "config.h"
 #include "ebpf_forwarder.h"
 #include "kvs_persist.h"
+#include "kvs_rocksdb.h"
 #include "kvstore.h"
 #include "master_service.h"
 #include "repl_backlog.h"
@@ -46,6 +47,9 @@ static void signal_handler(int sig) {
   /* 退出前提交未发出的 AOF */
   uringFlush();
 
+  /* RocksDB：flush WAL 并关闭，避免最后一批状态只在内存里 */
+  kvs_rocks_close();
+
   /* 通知 forwarder 退出并等待 */
   slave_manager_shutdown();
 
@@ -60,6 +64,8 @@ static void signal_handler(int sig) {
 }
 
 int main(int argc, char *argv[]) {
+  /* 日志按行刷新：重定向到文件时也能及时看到 RocksDB 加载/恢复信息 */
+  setvbuf(stdout, NULL, _IOLBF, 0);
   printf("[Main] PID: %d\n", getpid());
 
   if (load_config("./kvstore.conf") != 0) {
