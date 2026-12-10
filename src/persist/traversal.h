@@ -3,21 +3,6 @@
 
 #include "config.h"
 
-typedef struct KvInf {
-  char *type_name;
-  char **key;
-  char **value;
-  int count;
-} KvInf_t;
-
-// 遍历函数声明
-KvInf_t *traverse_rbtree(void);
-KvInf_t *traverse_hash(void);
-KvInf_t *traverse_skiplist(void);
-
-// 释放KvInf_t内存
-void free_kvinf(KvInf_t *inf);
-
 /* RDB 快照：buf 冻结只读，引用计数管理生命周期 */
 typedef struct rdb_snapshot {
   char *buf;   /* 冻结的 RDB 镜像 */

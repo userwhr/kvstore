@@ -20,225 +20,6 @@ extern kvs_hash_t *global_hash;
 extern kvs_skiplist_t *global_skiplist;
 extern kvs_list_store_t *global_list;
 
-// 安全字符串拷贝（内部使用）
-static char *safe_strdup(const char *str) {
-  if (!str)
-    return NULL;
-  size_t len = strlen(str) + 1;
-  char *new_str = (char *)malloc(len);
-  if (new_str) {
-    strcpy(new_str, str);
-  }
-  return new_str;
-}
-
-// 红黑树遍历回调（修复：扩容失败直接return，杜绝越界）
-typedef struct {
-  char **keys;
-  char **values;
-  int index;
-  int capacity;
-} RbtreeCollector;
-
-static void rbtree_collect_callback(const void *key, const void *value,
-                                    KvsRbtreeColor color, void *user_data) {
-  RbtreeCollector *collector = (RbtreeCollector *)user_data;
-  if (!collector || !key || !value)
-    return;
-
-  // 扩容：失败直接退出，不继续执行
-  if (collector->index >= collector->capacity) {
-    int new_cap = collector->capacity * 2;
-
-    /* 两个数组各自 realloc；任一失败时保留旧指针、capacity 不推进，
-     * 已扩大的那个数组只是多占一点内存，不影响正确性 */
-    char **new_keys =
-        (char **)realloc(collector->keys, sizeof(char *) * new_cap);
-    if (!new_keys)
-      return;
-    collector->keys = new_keys;
-
-    char **new_values =
-        (char **)realloc(collector->values, sizeof(char *) * new_cap);
-    if (!new_values)
-      return;
-    collector->values = new_values;
-    collector->capacity = new_cap;
-  }
-
-  collector->keys[collector->index] = safe_strdup((const char *)key);
-  collector->values[collector->index] = safe_strdup((const char *)value);
-  collector->index++;
-}
-
-// 红黑树遍历（修复：初始化结构体+内存安全）
-KvInf_t *traverse_rbtree(void) {
-
-  if (!g_config.enable_rbtree || !global_rbtree)
-    return NULL;
-
-  KvInf_t *inf = (KvInf_t *)malloc(sizeof(KvInf_t));
-  if (!inf)
-    return NULL;
-  inf->type_name = "rbtree";
-  inf->key = NULL;
-  inf->value = NULL;
-  inf->count = 0;
-
-  // 🔥 修复：栈上结构体清零（杜绝随机值）
-  RbtreeCollector collector = {0};
-  collector.capacity = 16;
-  collector.index = 0;
-  collector.keys = (char **)malloc(sizeof(char *) * collector.capacity);
-  collector.values = (char **)malloc(sizeof(char *) * collector.capacity);
-
-  if (!collector.keys || !collector.values) {
-    free(collector.keys);
-    free(collector.values);
-    free(inf);
-    return NULL;
-  }
-
-  rbtree_traverse(global_rbtree, rbtree_collect_callback, &collector);
-  inf->count = collector.index;
-  inf->key = collector.keys;
-  inf->value = collector.values;
-
-  // 安全收缩内存：realloc 失败时保留原数组，容量偏大不影响正确性
-  if (collector.index > 0 && collector.capacity > collector.index) {
-    char **new_keys =
-        (char **)realloc(collector.keys, sizeof(char *) * collector.index);
-    if (new_keys) {
-      collector.keys = new_keys;
-      inf->key = new_keys;
-    }
-
-    char **new_values =
-        (char **)realloc(collector.values, sizeof(char *) * collector.index);
-    if (new_values) {
-      collector.values = new_values;
-      inf->value = new_values;
-    }
-  }
-
-  return inf;
-}
-
-// 哈希表遍历（无修改，稳定）
-KvInf_t *traverse_hash(void) {
-  if (!g_config.enable_hash || !global_hash)
-    return NULL;
-  KvInf_t *inf = (KvInf_t *)malloc(sizeof(KvInf_t));
-  if (!inf)
-    return NULL;
-  inf->type_name = "hash";
-  int total = 0;
-  for (int i = 0; i < global_hash->max_slots; i++) {
-    hashnode_t *node = global_hash->nodes[i];
-    while (node) {
-      total++;
-      node = node->next;
-    }
-  }
-  inf->count = total;
-  if (total == 0) {
-    inf->key = NULL;
-    inf->value = NULL;
-    return inf;
-  }
-  inf->key = (char **)malloc(sizeof(char *) * total);
-  inf->value = (char **)malloc(sizeof(char *) * total);
-  if (!inf->key || !inf->value) {
-    free(inf->key);
-    free(inf->value);
-    free(inf);
-    return NULL;
-  }
-  int idx = 0;
-  for (int i = 0; i < global_hash->max_slots; i++) {
-    hashnode_t *node = global_hash->nodes[i];
-    while (node) {
-      inf->key[idx] = safe_strdup(node->key);
-      inf->value[idx] = safe_strdup(node->value);
-      if (!inf->key[idx] || !inf->value[idx]) {
-        for (int j = 0; j < idx; j++) {
-          free(inf->key[j]);
-          free(inf->value[j]);
-        }
-        free(inf->key);
-        free(inf->value);
-        free(inf);
-        return NULL;
-      }
-      idx++;
-      node = node->next;
-    }
-  }
-  return inf;
-}
-
-// 跳表遍历（无修改，稳定）
-KvInf_t *traverse_skiplist(void) {
-  if (!g_config.enable_skiplist || !global_skiplist)
-    return NULL;
-  KvInf_t *inf = (KvInf_t *)malloc(sizeof(KvInf_t));
-  if (!inf)
-    return NULL;
-  inf->type_name = "skiplist";
-  int total = 0;
-  Node *current = global_skiplist->header->forward[0];
-  while (current) {
-    total++;
-    current = current->forward[0];
-  }
-  inf->count = total;
-  if (total == 0) {
-    inf->key = NULL;
-    inf->value = NULL;
-    return inf;
-  }
-  inf->key = (char **)malloc(sizeof(char *) * total);
-  inf->value = (char **)malloc(sizeof(char *) * total);
-  if (!inf->key || !inf->value) {
-    free(inf->key);
-    free(inf->value);
-    free(inf);
-    return NULL;
-  }
-  current = global_skiplist->header->forward[0];
-  int idx = 0;
-  while (current) {
-    inf->key[idx] = safe_strdup(current->key);
-    inf->value[idx] = safe_strdup(current->value);
-    if (!inf->key[idx] || !inf->value[idx]) {
-      for (int j = 0; j < idx; j++) {
-        free(inf->key[j]);
-        free(inf->value[j]);
-      }
-      free(inf->key);
-      free(inf->value);
-      free(inf);
-      return NULL;
-    }
-    idx++;
-    current = current->forward[0];
-  }
-  return inf;
-}
-
-// 释放内存（无修改，稳定）
-void free_kvinf(KvInf_t *inf) {
-  if (!inf)
-    return;
-  for (int i = 0; i < inf->count; i++) {
-    free(inf->key[i]);
-    free(inf->value[i]);
-  }
-  free(inf->key);
-  free(inf->value);
-  free(inf);
-}
-
 // ====================== RDB 快照构造（引用计数 + 异步落盘） ======================
 #define RDB_BUF_INIT_SIZE (1024 * 1024) // 初始 1MB
 
@@ -309,6 +90,33 @@ static void rdb_buf_list_entry(const char *key, const kvs_list_t *list,
   }
 }
 
+/* 直接遍历结构写入缓冲，避免中间 KvInf_t 拷贝 */
+static void rdb_buf_section(RdbBuf *buf, const char *type, uint64_t count) {
+  char header[64];
+  int hlen = snprintf(header, sizeof(header), "%s %llu\n", type,
+                      (unsigned long long)count);
+  if (rdb_buf_ensure(buf, (size_t)hlen) == 0)
+    rdb_buf_write(buf, header, (size_t)hlen);
+}
+
+static void rdb_rbtree_cb(const void *key, const void *value,
+                          KvsRbtreeColor color, void *user_data) {
+  (void)color;
+  rdb_buf_kv((RdbBuf *)user_data, (const char *)key, (const char *)value);
+}
+
+static void rdb_buf_hash(RdbBuf *buf, kvs_hash_t *hash) {
+  for (int i = 0; i < hash->max_slots; i++) {
+    for (hashnode_t *node = hash->nodes[i]; node; node = node->next)
+      rdb_buf_kv(buf, node->key, node->value);
+  }
+}
+
+static void rdb_buf_skiplist(RdbBuf *buf, kvs_skiplist_t *sl) {
+  for (Node *n = sl->header->forward[0]; n; n = n->forward[0])
+    rdb_buf_kv(buf, n->key, n->value);
+}
+
 /* ==================== 快照对象生命周期 ==================== */
 
 static void rdb_snapshot_destroy(rdb_snapshot_t *snap) {
@@ -350,54 +158,26 @@ rdb_snapshot_t *rdb_snapshot_build(void) {
   }
 
   // 红黑树
-  if (g_config.enable_rbtree) {
-    KvInf_t *inf = traverse_rbtree();
-    if (!inf)
-      goto fail;
-    char header[64];
-    int hlen = sprintf(header, "rbtree %d\n", inf->count);
-    rdb_buf_ensure(&buf, hlen);
-    rdb_buf_write(&buf, header, hlen);
-    for (int i = 0; i < inf->count; i++)
-      rdb_buf_kv(&buf, inf->key[i], inf->value[i]);
-    free_kvinf(inf);
+  if (g_config.enable_rbtree && global_rbtree) {
+    rdb_buf_section(&buf, "rbtree", (uint64_t)global_rbtree->count);
+    rbtree_traverse(global_rbtree, rdb_rbtree_cb, &buf);
   }
 
   // 哈希
-  if (g_config.enable_hash) {
-    KvInf_t *inf = traverse_hash();
-    if (!inf)
-      goto fail;
-    char header[64];
-    int hlen = sprintf(header, "hash %d\n", inf->count);
-    rdb_buf_ensure(&buf, hlen);
-    rdb_buf_write(&buf, header, hlen);
-    for (int i = 0; i < inf->count; i++)
-      rdb_buf_kv(&buf, inf->key[i], inf->value[i]);
-    free_kvinf(inf);
+  if (g_config.enable_hash && global_hash) {
+    rdb_buf_section(&buf, "hash", (uint64_t)global_hash->count);
+    rdb_buf_hash(&buf, global_hash);
   }
 
   // 跳表
-  if (g_config.enable_skiplist) {
-    KvInf_t *inf = traverse_skiplist();
-    if (!inf)
-      goto fail;
-    char header[64];
-    int hlen = sprintf(header, "skiplist %d\n", inf->count);
-    rdb_buf_ensure(&buf, hlen);
-    rdb_buf_write(&buf, header, hlen);
-    for (int i = 0; i < inf->count; i++)
-      rdb_buf_kv(&buf, inf->key[i], inf->value[i]);
-    free_kvinf(inf);
+  if (g_config.enable_skiplist && global_skiplist) {
+    rdb_buf_section(&buf, "skiplist", (uint64_t)global_skiplist->count);
+    rdb_buf_skiplist(&buf, global_skiplist);
   }
 
-  // List（FEAT-001）：每个 key 一条记录，元素按 head→tail 顺序写入
+  // List：每个 key 一条记录，元素按 head→tail 顺序写入
   if (g_config.enable_list && global_list) {
-    char header[64];
-    int hlen = sprintf(header, "list %llu\n",
-                       (unsigned long long)list_key_count(global_list));
-    rdb_buf_ensure(&buf, hlen);
-    rdb_buf_write(&buf, header, hlen);
+    rdb_buf_section(&buf, "list", (uint64_t)list_key_count(global_list));
     list_foreach(global_list, rdb_buf_list_entry, &buf);
   }
 
