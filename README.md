@@ -9,7 +9,7 @@
 - **Redis 兼容**：完整 RESP 协议支持，可使用 `redis-cli` 连接
 - **持久化**：RocksDB 状态持久化（按 key 保存最新值，崩溃恢复）+ RDB 快照（SAVE / 主从全量同步）
 - **主从复制**：RDMA 全量同步 + eBPF XDP 增量同步
-- **内存优化**：集成 jemalloc 内存分配器
+- **内存优化**：链接 jemalloc 覆盖 glibc malloc（不依赖其头文件），FLUSHALL 时按 arena purge 归还内存
 - **Pipeline 支持**：批量命令执行，大幅提升吞吐量
 - **配置驱动**：灵活的配置文件控制所有参数
 ## 架构
@@ -65,7 +65,7 @@
 | libbpf | eBPF 库 | `libbpf-dev` |
 | libelf | ELF 解析（eBPF 依赖） | `libelf-dev` |
 | zlib | 压缩（eBPF 依赖） | `zlib1g-dev` |
-| jemalloc | 内存分配器（可选） | `libjemalloc-dev` |
+| jemalloc | 内存分配器（链接时覆盖 glibc malloc，不需要头文件） | `libjemalloc-dev` |
 | hiredis | Redis 客户端（测试用） | `libhiredis-dev` |
 
 一键安装所有依赖（Ubuntu/Debian）：
@@ -110,8 +110,8 @@ make
 
 | 目标 | 说明 |
 |------|------|
-| `make` | 编译主服务器（含 jemalloc 和 eBPF） |
-| `make nojemalloc` | 编译主服务器（不含 jemalloc） |
+| `make` | 编译主服务器（链接 jemalloc + eBPF） |
+| `make nojemalloc` | 编译主服务器（链接 glibc malloc，用于对比） |
 | `make debug` | 编译调试版本（含调试符号） |
 | `make slave` | 编译从服务器 |
 | `make test` | 编译测试客户端 |

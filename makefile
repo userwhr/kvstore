@@ -5,7 +5,7 @@
 #   make -j              并行构建
 #   make debug           带 -g 的 debug 版
 #   make slave           release 对象的 slave 版
-#   make nojemalloc      不用 jemalloc 的 noje 版
+#   make nojemalloc      不链接 jemalloc（用 glibc malloc，便于对比）
 #   make compile         只编译 release 目标文件（不链接）
 #   make compile_debug / compile_nojemalloc
 #   make ebpf            只编译 eBPF 程序 + forwarder
@@ -13,9 +13,10 @@
 #   make list-unit 等    各单元测试
 #   make clean
 #
-# 三种配置使用独立的对象目录，切换配置不会互相污染：
-#   build/release/  build/debug/  build/nojemalloc/
+# release 与 debug 使用独立对象目录，切换配置不会互相污染：
+#   build/release/  build/debug/
 # 对象文件带 -MMD 依赖，头文件改动会自动触发重编。
+# jemalloc 通过链接 -ljemalloc 覆盖 glibc 的 malloc/free（无需包含其头文件）。
 # ============================================================================
 
 CC    := gcc
@@ -37,28 +38,24 @@ SERVER_SRCS := $(filter-out $(SRC_DIR)/replication/XDP.bpf.c $(SRC_DIR)/replicat
                             $(wildcard $(SRC_DIR)/*/*.c))
 MAIN_SRC    := main.c
 
-# 各配置的对象目录
+# 各配置的对象目录（nojemalloc 复用 release 对象，只是链接时不带 jemalloc）
 REL_DIR  := $(BUILD_DIR)/release
 DBG_DIR  := $(BUILD_DIR)/debug
-NOJE_DIR := $(BUILD_DIR)/nojemalloc
 
 # 各配置的目标文件（含 main.o）
 OBJS_IN = $(patsubst $(SRC_DIR)/%.c,$(1)/%.o,$(SERVER_SRCS)) $(1)/main.o
-REL_OBJS  := $(call OBJS_IN,$(REL_DIR))
-DBG_OBJS  := $(call OBJS_IN,$(DBG_DIR))
-NOJE_OBJS := $(call OBJS_IN,$(NOJE_DIR))
+REL_OBJS := $(call OBJS_IN,$(REL_DIR))
+DBG_OBJS := $(call OBJS_IN,$(DBG_DIR))
 
-REL_DEPS  := $(REL_OBJS:.o=.d)
-DBG_DEPS  := $(DBG_OBJS:.o=.d)
-NOJE_DEPS := $(NOJE_OBJS:.o=.d)
+REL_DEPS := $(REL_OBJS:.o=.d)
+DBG_DEPS := $(DBG_OBJS:.o=.d)
 
 # 编译选项
 EXTRA_CFLAGS ?=
 INCLUDES     := $(addprefix -I$(SRC_DIR)/,$(SUBDIRS))
 DEPFLAGS     := -MMD -MP
-REL_CFLAGS   := -O2 -DUSE_JEMALLOC $(EXTRA_CFLAGS)
-DBG_CFLAGS   := -O2 -g -DUSE_JEMALLOC $(EXTRA_CFLAGS)
-NOJE_CFLAGS  := -O2 $(EXTRA_CFLAGS)
+REL_CFLAGS   := -O2 $(EXTRA_CFLAGS)
+DBG_CFLAGS   := -O2 -g $(EXTRA_CFLAGS)
 
 # 链接选项
 THREAD_LIBS := -lpthread
@@ -91,9 +88,8 @@ endef
 
 $(eval $(call OBJ_RULES,$(REL_DIR),REL))
 $(eval $(call OBJ_RULES,$(DBG_DIR),DBG))
-$(eval $(call OBJ_RULES,$(NOJE_DIR),NOJE))
 
--include $(REL_DEPS) $(DBG_DEPS) $(NOJE_DEPS)
+-include $(REL_DEPS) $(DBG_DEPS)
 
 # ============================================================================
 # 链接
@@ -107,8 +103,8 @@ $(DEBUG_TARGET): $(DBG_OBJS) $(BPF_OBJ) $(BPF_FWD)
 $(SLAVE_TARGET): $(REL_OBJS)
 	$(CC) $(REL_OBJS) $(REL_LIBS) -o $@
 
-$(NOJE_TARGET): $(NOJE_OBJS) $(BPF_OBJ) $(BPF_FWD)
-	$(CC) $(NOJE_OBJS) $(NOJE_LIBS) -o $@
+$(NOJE_TARGET): $(REL_OBJS) $(BPF_OBJ) $(BPF_FWD)
+	$(CC) $(REL_OBJS) $(NOJE_LIBS) -o $@
 
 # 兼容原有目标名：nojemalloc 产出 noje
 nojemalloc: $(NOJE_TARGET)
@@ -118,7 +114,8 @@ nojemalloc: $(NOJE_TARGET)
 # ============================================================================
 compile: $(REL_OBJS)
 compile_debug: $(DBG_OBJS)
-compile_nojemalloc: $(NOJE_OBJS)
+# 与 release 共用对象（差异只在链接时是否带 jemalloc）
+compile_nojemalloc: $(REL_OBJS)
 
 # ============================================================================
 # eBPF
@@ -129,7 +126,7 @@ $(BPF_OBJ): $(SRC_DIR)/replication/XDP.bpf.c
 
 $(BPF_FWD): $(SRC_DIR)/replication/ebpf_forwarder_main.c $(SRC_DIR)/replication/ebpf_forwarder.c $(SRC_DIR)/core/config.c
 	@mkdir -p $(BPF_DIR)
-	$(CC) -O2 -g -DUSE_JEMALLOC $(INCLUDES) $^ $(EBPF_LIBS) -o $@
+	$(CC) -O2 -g $(INCLUDES) $^ $(EBPF_LIBS) -o $@
 
 ebpf: $(BPF_OBJ) $(BPF_FWD)
 	@echo "eBPF 编译完成！（BPF程序 + forwarder）"

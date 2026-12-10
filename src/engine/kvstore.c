@@ -6,17 +6,19 @@
 #include "server.h"
 #include "slave_manager.h"
 #include "traversal.h"
-#ifdef USE_JEMALLOC
-#include <jemalloc/jemalloc.h>
-#else
-#include <malloc.h>
-#endif
+#include <malloc.h> /* malloc_trim：未链接 jemalloc 时的兜底 */
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
+
+/* jemalloc 的 mallctl：直接声明，避免依赖 <jemalloc/jemalloc.h>。
+ * 链接 -ljemalloc 时由 jemalloc 提供；未链接时是弱符号（NULL），
+ * FLUSHALL 走 malloc_trim 兜底。 */
+extern int mallctl(const char *name, void *oldp, size_t *oldlenp, void *newp,
+                   size_t newlen) __attribute__((weak));
 
 extern file_content_t *kvs_log; // 日志文件mmap以及信息存储的结构体
 extern char *command[];
@@ -1106,9 +1108,8 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       list_store_destroy(global_list);
       list_store_init(global_list, LIST_INIT_BUCKETS);
     }
-    // 强制归还 free 的内存给 OS，降低 RSS
-    #ifdef USE_JEMALLOC
-    {
+    // 主动归还 free 的内存给 OS，降低 RSS
+    if (mallctl != NULL) { /* 链接了 jemalloc：按 arena 主动 purge */
       unsigned narenas = 0;
       size_t len = sizeof(narenas);
       if (mallctl("arenas.narenas", &narenas, &len, NULL, 0) == 0) {
@@ -1118,10 +1119,9 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
           mallctl(cmd, NULL, NULL, NULL, 0);
         }
       }
+    } else { /* 纯 glibc malloc：把空闲的堆顶还给内核 */
+      malloc_trim(0);
     }
-    #else
-    malloc_trim(0);
-    #endif
     /* FLUSHALL 属于状态变更，要进复制 backlog */
     kvs_rocks_flushall();
     result.need_repl = 1;
