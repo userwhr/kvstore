@@ -2,6 +2,7 @@
 #include "server.h"
 #include "iouringTodesk.h"
 #include "kvs_persist.h"
+#include "kvs_rocksdb.h"
 #include "config.h"
 #include "slave_manager.h"
 #include "repl_backlog.h"
@@ -256,6 +257,7 @@ static void blocked_expire(void) {
 /* 把 BLPOP/BRPOP 的弹出效果改写为 LPOP/RPOP 写入 AOF */
 static void aof_write_rewritten(const char *cmd, const char *key) {
   if (g_config.enable_incremental_persist != 1) return;
+  if (kvs_rocks_enabled()) return; /* 弹出效果由 RocksDB 状态记录 */
   if (!Icr_log || Icr_log->file_fd < 0 || !cmd || !key) return;
 
   size_t clen = strlen(cmd), klen = strlen(key);
@@ -493,7 +495,7 @@ static void execute_one_cmd(conn_t *conn, int fd, char *tokens[], int argc,
                             char *msg, int msg_len, int curr_off, int cap) {
   /* WAL：先写 AOF 并提交，再修改存储引擎；写成功则执行阶段不再重复写 */
   int aof_prelogged = 0;
-  if (g_config.enable_incremental_persist == 1)
+  if (g_config.enable_incremental_persist == 1 && !kvs_rocks_enabled())
     aof_prelogged = kvs_aof_prelog(tokens, argc, msg, msg_len);
 
   kvs_result_t kvs_ret;
@@ -501,9 +503,21 @@ static void execute_one_cmd(conn_t *conn, int fd, char *tokens[], int argc,
                                 cap);
   int curr_len = kvs_ret.len;
 
+  /* 状态持久化失败：内存已改但磁盘没落，不能回成功 */
+  if (kvs_rocks_take_error()) {
+    const char *emsg = "-ERR persistence failed\r\n";
+    int elen = (int)strlen(emsg);
+    if (curr_off + elen <= cap) {
+      memcpy(conn->wbuffer + curr_off, emsg, (size_t)elen);
+      curr_len = elen;
+      kvs_ret.no_reply = 0;
+    }
+  }
+
   if (kvs_ret.list_pushed) g_ready_pending = 1;
 
-  if (kvs_ret.need_aof && g_config.enable_incremental_persist == 1) {
+  if (kvs_ret.need_aof && g_config.enable_incremental_persist == 1 &&
+      !kvs_rocks_enabled()) {
     if (!aof_prelogged) { /* 预写失败时的兜底：仍按旧路径写一次 */
       char *async_buf = (char *)malloc(msg_len + 1);
       if (async_buf) {
