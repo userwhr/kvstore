@@ -6,6 +6,7 @@
 #include "rbtree.h"
 #include "skiplist.h"
 #include "traversal.h"
+#include "rdb_format.h"
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -336,6 +337,13 @@ rdb_snapshot_t *rdb_snapshot_build(void) {
   if (buf.err) {
     perror("[RDB] malloc buffer failed");
     return NULL;
+  }
+
+  /* 文件头：magic + 8 字节保留区 */
+  if (rdb_buf_ensure(&buf, RDB_HEADER_SIZE) == 0) {
+    rdb_buf_write(&buf, RDB_MAGIC, RDB_MAGIC_LEN);
+    char reserved[8] = {0};
+    rdb_buf_write(&buf, reserved, sizeof(reserved));
   }
 
   // 红黑树

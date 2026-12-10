@@ -2,6 +2,7 @@
 #include "kvstore.h"
 #include "hash.h"
 #include "resp.h"
+#include "rdb_format.h"
 #include <strings.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -316,6 +317,16 @@ int snapshot_restore_from_mmap(file_content_t *fc) {
 
   char *data = (char *)fc->file_data;
   size_t size = fc->file_size;
+
+  /* 只接受带 magic 的文件，不做旧格式兼容 */
+  if (size < RDB_HEADER_SIZE ||
+      memcmp(data, RDB_MAGIC, RDB_MAGIC_LEN) != 0) {
+    fprintf(stderr, "错误：RDB magic 不匹配");
+    fputc(10, stderr);
+    return -1;
+  }
+  data += RDB_HEADER_SIZE;
+  size -= RDB_HEADER_SIZE;
   size_t pos = 0;
 
   char current_type[32] = {0};
