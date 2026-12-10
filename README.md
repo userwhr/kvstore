@@ -212,6 +212,13 @@ FIFO 执行、无任务时不空转」的队列场景，可直接被 `redis-cli`
 - **主从**：全量同步走 RDB（含 list 段）；增量同步由 eBPF forwarder 按写命令白名单
   转发，8 条 list 命令已加入白名单；从节点上来自 Master 的复制连接遇到 BLPOP
   **不会阻塞**（避免复制流停摆；客户端直连从节点的 BLPOP 仍可正常阻塞）。
+- **RocksDB 状态持久化（可选，替代 AOF）**：`ENABLE_ROCKSDB_PERSIST yes` 后，每个写命令
+  在内存执行成功后按 key 写入 RocksDB（编码 `type|klen|key[|pos]`），重复 `SET` 同一 key
+  只保留最新版本，不再像 AOF 一样按历史命令堆积；启动时 `rocksdb_open()` 自动重放 WAL，
+  再全量遍历逻辑 key 重建内存结构，**不回放命令**。`SAVE` 会顺带触发一次全量 compaction
+  回收被覆盖的旧版本；`ROCKSDB_SYNC` 支持 `no / everysec / always`，默认 `everysec`。
+  打开后 AOF 写入与回放自动跳过（避免同一份数据写两遍），RocksDB 与内存结构是
+  「durable mirror + 内存服务层」的关系。
 
 ### 兼容性说明与已知差异
 
