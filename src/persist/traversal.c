@@ -7,6 +7,7 @@
 #include "skiplist.h"
 #include "traversal.h"
 #include "rdb_format.h"
+#include "crc32c.h"
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -339,13 +340,13 @@ rdb_snapshot_t *rdb_snapshot_build(void) {
     return NULL;
   }
 
-  /* 文件头：magic + version + flags */
+  /* 文件头：magic + version + flags + payload_len，长度稍后回填 */
   if (rdb_buf_ensure(&buf, RDB_HEADER_SIZE) == 0) {
-    rdb_buf_write(&buf, RDB_MAGIC, RDB_MAGIC_LEN);
-    char rest[8] = {0};
-    rdb_put_u32(rest, RDB_VERSION_CURRENT);
-    rdb_put_u32(rest + 4, 0); /* flags */
-    rdb_buf_write(&buf, rest, sizeof(rest));
+    char header[RDB_HEADER_SIZE] = {0};
+    memcpy(header, RDB_MAGIC, RDB_MAGIC_LEN);
+    rdb_put_u32(header + RDB_VERSION_OFFSET, RDB_VERSION_CURRENT);
+    rdb_put_u32(header + RDB_FLAGS_OFFSET, 0);
+    rdb_buf_write(&buf, header, sizeof(header));
   }
 
   // 红黑树
@@ -399,6 +400,13 @@ rdb_snapshot_t *rdb_snapshot_build(void) {
     rdb_buf_write(&buf, header, hlen);
     list_foreach(global_list, rdb_buf_list_entry, &buf);
   }
+
+  /* 回填 payload 长度，并在文件尾追加 CRC32C */
+  uint64_t payload_len = buf.len - RDB_HEADER_SIZE;
+  rdb_put_u64(buf.data + RDB_PAYLOAD_LEN_OFFSET, payload_len);
+  uint32_t crc = crc32c(0, buf.data, buf.len);
+  if (rdb_buf_ensure(&buf, RDB_CRC_LEN) == 0)
+    rdb_buf_write(&buf, &crc, RDB_CRC_LEN);
 
   /* 任何一次扩容失败都放弃整份快照，绝不发布残缺镜像 */
   if (buf.err) {
