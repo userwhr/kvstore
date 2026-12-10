@@ -14,9 +14,7 @@
 #include <strings.h>
 #include <unistd.h>
 
-/* jemalloc 的 mallctl：直接声明，避免依赖 <jemalloc/jemalloc.h>。
- * 链接 -ljemalloc 时由 jemalloc 提供；未链接时是弱符号（NULL），
- * FLUSHALL 走 malloc_trim 兜底。 */
+/* jemalloc 的 mallctl：直接声明，避免依赖其头文件；未链接时为 NULL。 */
 extern int mallctl(const char *name, void *oldp, size_t *oldlenp, void *newp,
                    size_t newlen) __attribute__((weak));
 

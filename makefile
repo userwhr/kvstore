@@ -1,23 +1,5 @@
-# ============================================================================
-# KVStore 构建
-#
-#   make                 release 版 kvstore（默认）
-#   make -j              并行构建
-#   make debug           带 -g 的 debug 版
-#   make slave           release 对象的 slave 版
-#   make nojemalloc      不链接 jemalloc（用 glibc malloc，便于对比）
-#   make compile         只编译 release 目标文件（不链接）
-#   make compile_debug / compile_nojemalloc
-#   make ebpf            只编译 eBPF 程序 + forwarder
-#   make test / bench    测试客户端 / 压测工具
-#   make list-unit 等    各单元测试
-#   make clean
-#
-# release 与 debug 使用独立对象目录，切换配置不会互相污染：
-#   build/release/  build/debug/
-# 对象文件带 -MMD 依赖，头文件改动会自动触发重编。
-# jemalloc 通过链接 -ljemalloc 覆盖 glibc 的 malloc/free（无需包含其头文件）。
-# ============================================================================
+# KVStore 构建：make / make debug / make slave / make nojemalloc / make ebpf
+# 对象目录 build/<config>/，-MMD 跟踪头文件依赖；-ljemalloc 覆盖 glibc malloc。
 
 CC    := gcc
 CLANG := clang
