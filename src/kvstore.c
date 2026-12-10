@@ -19,7 +19,6 @@
 #include <unistd.h>
 
 extern file_content_t *kvs_log; // 日志文件mmap以及信息存储的结构体
-extern file_content_t *Icr_log;
 extern char *command[];
 extern int COMMAND_COUNT;
 
@@ -287,100 +286,6 @@ static int cmdMetaCount(void) {
   return COMMAND_COUNT < KVS_CMD_MAX ? COMMAND_COUNT : KVS_CMD_MAX;
 }
 
-/* 需要 WAL 预写的写命令（与各 case 里置 need_aof 的条件对应） */
-static int cmdNeedsAof(int cmd) {
-  switch (cmd) {
-  case KVS_CMD_SET:
-  case KVS_CMD_DEL:
-  case KVS_CMD_MOD:
-  case KVS_CMD_RSET:
-  case KVS_CMD_RDEL:
-  case KVS_CMD_RMOD:
-  case KVS_CMD_HSET:
-  case KVS_CMD_HDEL:
-  case KVS_CMD_HMOD:
-  case KVS_CMD_SKSET:
-  case KVS_CMD_SKDEL:
-  case KVS_CMD_SKMOD:
-  case KVS_CMD_LPUSH:
-  case KVS_CMD_RPUSH:
-  case KVS_CMD_LPOP:
-  case KVS_CMD_RPOP:
-    return 1;
-  default:
-    return 0;
-  }
-}
-
-/* 与执行阶段一致的参数个数检查，避免把必然失败的命令写进 AOF */
-static int cmdAofArityOk(int cmd, int argc) {
-  switch (cmd) {
-  case KVS_CMD_SET:
-  case KVS_CMD_MOD:
-  case KVS_CMD_RSET:
-  case KVS_CMD_RMOD:
-  case KVS_CMD_HSET:
-  case KVS_CMD_HMOD:
-  case KVS_CMD_SKSET:
-  case KVS_CMD_SKMOD:
-    return argc == 3;
-  case KVS_CMD_DEL:
-  case KVS_CMD_RDEL:
-  case KVS_CMD_HDEL:
-  case KVS_CMD_SKDEL:
-  case KVS_CMD_LPOP:
-  case KVS_CMD_RPOP:
-    return argc == 2;
-  case KVS_CMD_LPUSH:
-  case KVS_CMD_RPUSH:
-    return argc >= 3;
-  default:
-    return 0;
-  }
-}
-
-/*
- * WAL 预写：在修改存储引擎之前把原始 RESP 命令追加到 AOF，并立即提交 SQ。
- * 返回 1 表示已预写（执行成功后不要再写一次），0 表示不需要或写入失败。
- *
- * 说明：依赖运行时状态才会失败的命令（key 不存在/空列表）无法在预写阶段判断，
- * 可能留下一条 no-op 记录；回放时同样的状态会再次失败，不影响最终数据。
- * BLPOP/BRPOP 的 AOF 记录是"实际弹出效果"（LPOP/RPOP），仍在执行后写。
- */
-int kvs_aof_prelog(char *tokens[], int argc, const char *msg, int msg_len) {
-  if (g_config.enable_incremental_persist != 1)
-    return 0;
-  /* RocksDB 状态持久化生效时不再写命令日志（否则同一份数据写两遍） */
-  if (kvs_rocks_enabled())
-    return 0;
-  if (!Icr_log || Icr_log->file_fd < 0)
-    return 0;
-  if (!tokens || !tokens[0] || argc <= 0 || !msg || msg_len <= 0)
-    return 0;
-
-  int cmd = cmdHashLookup(tokens[0], (int)strlen(tokens[0]));
-  if (cmd < 0 || cmd >= KVS_CMD_MAX || !cmdNeedsAof(cmd))
-    return 0;
-  if (!cmdAofArityOk(cmd, argc))
-    return 0;
-
-  char *buf = (char *)malloc((size_t)msg_len + 1);
-  if (!buf)
-    return 0;
-  memcpy(buf, msg, (size_t)msg_len);
-  buf[msg_len] = '\0';
-
-  if (uringAsyncWrite(Icr_log->file_fd, buf, (size_t)msg_len, 0, writeCallback,
-                      buf) < 0) {
-    free(buf);
-    return 0;
-  }
-
-  /* SQ 只是用户态队列：必须在改内存之前 submit，否则崩溃时记录还在环里 */
-  uringFlush();
-  return 1;
-}
-
 kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
                                  char *response, int resp_cap) {
   kvs_result_t result = {0};
@@ -434,14 +339,14 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
     if (ret < 0) {
       length = sprintf(response, "-MSG ERR\r\n");
     } else if (ret == 0) {
-      result.need_aof = 1;
+      result.need_repl = 1;
       kvs_rocks_set(KVS_RS_ARRAY, tokens[1], tokens[2], strlen(tokens[2]));
       length = sprintf(response, "+OK\r\n");
     } else if (ret > 0) {
       // key 已存在，覆盖旧值
       int mod_ret = array_mod(global_array, tokens[1], tokens[2]);
       if (mod_ret == 0) {
-        result.need_aof = 1;
+        result.need_repl = 1;
         kvs_rocks_set(KVS_RS_ARRAY, tokens[1], tokens[2], strlen(tokens[2]));
         length = sprintf(response, "+OK\r\n");
       } else {
@@ -481,7 +386,7 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
     if (ret == -1) {
       length = sprintf(response, "-Param error\r\n");
     } else if (ret == 0) {
-      result.need_aof = 1;
+      result.need_repl = 1;
       kvs_rocks_del(KVS_RS_ARRAY, tokens[1]);
       length = sprintf(response, "+OK\r\n");
     } else if (ret == 1) {
@@ -499,7 +404,7 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
     if (ret < 0) {
       length = sprintf(response, "-Param Error\r\n");
     } else if (ret == 0) {
-      result.need_aof = 1;
+      result.need_repl = 1;
       kvs_rocks_set(KVS_RS_ARRAY, tokens[1], tokens[2], strlen(tokens[2]));
       length = sprintf(response, "+OK\r\n");
     } else if (ret > 0) {
@@ -528,7 +433,7 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       break;
     }
     ret = rbtree_set(global_rbtree, tokens[1], tokens[2]);
-    result.need_aof = 1;
+    result.need_repl = 1;
     if (ret < 0) {
       length = sprintf(response, "-ERR error\r\n");
     } else if (ret == 0) {
@@ -572,7 +477,7 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
     if (ret == -1) {
       length = sprintf(response, "-ERR error\r\n");
     } else if (ret == 0) {
-      result.need_aof = 1;
+      result.need_repl = 1;
       kvs_rocks_del(KVS_RS_RBTREE, tokens[1]);
       length = sprintf(response, "+OK\r\n");
     } else {
@@ -593,7 +498,7 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
     if (ret < 0) {
       length = sprintf(response, "-ERR error\r\n");
     } else if (ret == 0) {
-      result.need_aof = 1;
+      result.need_repl = 1;
       kvs_rocks_set(KVS_RS_RBTREE, tokens[1], tokens[2], strlen(tokens[2]));
       length = sprintf(response, "+OK\r\n");
     } else if (ret > 0) {
@@ -622,7 +527,7 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       break;
     }
     ret = hash_set(global_hash, tokens[1], tokens[2]);
-    result.need_aof = 1;
+    result.need_repl = 1;
     if (ret < 0) {
       length = sprintf(response, "-ERR error\r\n");
     } else if (ret == 0) {
@@ -664,7 +569,7 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
     if (ret == -1) {
       length = sprintf(response, "-ERR error\r\n");
     } else if (ret == 0) {
-      result.need_aof = 1;
+      result.need_repl = 1;
       kvs_rocks_del(KVS_RS_HASH, tokens[1]);
       length = sprintf(response, "+OK\r\n");
     }
@@ -680,7 +585,7 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
     if (ret < 0) {
       length = sprintf(response, "-ERR error\r\n");
     } else if (ret == 0) {
-      result.need_aof = 1;
+      result.need_repl = 1;
       kvs_rocks_set(KVS_RS_HASH, tokens[1], tokens[2], strlen(tokens[2]));
       length = sprintf(response, "+OK\r\n");
     } else if (ret > 0) {
@@ -709,7 +614,7 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       break;
     }
     ret = skiplist_set(global_skiplist, tokens[1], tokens[2]);
-    result.need_aof = 1;
+    result.need_repl = 1;
     if (ret < 0) {
       length = sprintf(response, "-ERR error\r\n");
     } else if (ret == 0) {
@@ -753,7 +658,7 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
     if (ret == -1) {
       length = sprintf(response, "-ERR error\r\n");
     } else if (ret == 0) {
-      result.need_aof = 1;
+      result.need_repl = 1;
       kvs_rocks_del(KVS_RS_SKIPLIST, tokens[1]);
       length = sprintf(response, "+OK\r\n");
     }
@@ -769,7 +674,7 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
     if (ret < 0) {
       length = sprintf(response, "-ERR error\r\n");
     } else if (ret == 0) {
-      result.need_aof = 1;
+      result.need_repl = 1;
       kvs_rocks_set(KVS_RS_SKIPLIST, tokens[1], tokens[2], strlen(tokens[2]));
       length = sprintf(response, "+OK\r\n");
     } else if (ret > 0) {
@@ -827,7 +732,7 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       length = snprintf(response, (size_t)resp_cap, "-ERR out of memory\r\n");
       break;
     }
-    result.need_aof = 1;
+    result.need_repl = 1;
     kvs_rocks_list_push(tokens[1], &tokens[2], count - 2, left);
     result.list_pushed = 1; /* 需要唤醒 BLPOP/BRPOP 等待者 */
     length = snprintf(response, (size_t)resp_cap, ":%llu\r\n",
@@ -873,7 +778,7 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       rw_init(&w, response, resp_cap);
       rw_str(&w, "-ERR response too large\r\n");
     }
-    result.need_aof = 1;
+    result.need_repl = 1;
     kvs_rocks_list_pop(tokens[1], left);
     length = w.len;
     break;
@@ -935,10 +840,10 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
         rw_init(&w, response, resp_cap);
         rw_str(&w, "-ERR response too large\r\n");
       }
-      /* AOF 中不能出现 BLPOP（回放会阻塞），改写为等价的 LPOP/RPOP */
-      result.aof_cmd = left ? "lpop" : "rpop";
-      result.aof_key = tokens[i];
-      result.need_aof = 0;
+      /* 复制 backlog 中不能出现 BLPOP（从节点会阻塞），改写为等价的 LPOP/RPOP */
+      result.repl_cmd = left ? "lpop" : "rpop";
+      result.repl_key = tokens[i];
+      result.need_repl = 0;
       kvs_rocks_list_pop(tokens[i], left);
       length = w.len;
       served = 1;
@@ -1217,7 +1122,7 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
     #else
     malloc_trim(0);
     #endif
-    /* FLUSHALL 不写 AOF，但属于状态变更，要进复制 backlog */
+    /* FLUSHALL 属于状态变更，要进复制 backlog */
     kvs_rocks_flushall();
     result.need_repl = 1;
     length = sprintf(response, "+OK\r\n");

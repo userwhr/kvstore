@@ -26,7 +26,8 @@ typedef struct file_content {
 int fcInit(const char *filename, file_content_t *fc);
 int map_file_to_struct(file_content_t *fc);
 void free_file_content(file_content_t *fc);
-int AOF_commands_from_mmap(file_content_t *fc);
+/* 把一段 RESP 命令流（复制同步表 / 内存缓冲）逐条应用到存储引擎 */
+int kvs_apply_commands(file_content_t *fc);
 int snapshot_restore_from_mmap(file_content_t *fc);
 
 #endif

@@ -6,8 +6,8 @@ FEAT-001 List 持久化验收（§9.3）
 自管理 kvstore 进程与配置，覆盖：
   1. RDB 全量：RPUSH/LPUSH 多值 → SAVE → 重启 → 顺序完整恢复
   2. RDB 全量：弹出后变空的 key 不复活
-  3. AOF 增量：多值 PUSH → 重启 → 顺序恢复
-  4. AOF 增量：BLPOP 写入 AOF 时改写为 LPOP，回放不阻塞且不复活已弹出元素
+  3. RocksDB：多值 PUSH / BLPOP → kill -9 → 重启 → 顺序恢复、已弹出元素不复活
+  4. RocksDB：FLUSHALL 后重启仍为空
   5. FLUSHALL 清空列表，DBCOUNT 含 list 计数
 
 用法：python3 test/test_list_persist.py [kvstore 可执行文件路径]
@@ -122,16 +122,17 @@ class Client(object):
 
 
 class Server(object):
-    def __init__(self, workdir, port, full_persist, incremental, rdb="./log/full.rdb",
-                 aof="./log/icr.aof"):
+    def __init__(self, workdir, port, full_persist, rocksdb=False,
+                 rdb="./log/full.rdb", rocksdb_path="./log/rocksdb"):
         self.workdir = workdir
         self.port = port
         os.makedirs(os.path.join(workdir, "log"), exist_ok=True)
         conf = []
         conf.append("ENABLE_FULL_PERSIST %s" % ("yes" if full_persist else "no"))
-        conf.append("ENABLE_INCREMENTAL_PERSIST %s" % ("yes" if incremental else "no"))
+        conf.append("ENABLE_ROCKSDB_PERSIST %s" % ("yes" if rocksdb else "no"))
         conf.append('LOG_PATH "%s"' % rdb)
-        conf.append('LOG_PATH_ICR "%s"' % aof)
+        conf.append('ROCKSDB_PATH "%s"' % rocksdb_path)
+        conf.append("ROCKSDB_SYNC everysec")
         conf.append("BUFFER_LENGTH 10240")
         conf.append("ENABLE_RBTREE yes")
         conf.append("ENABLE_ARRAY yes")
@@ -221,7 +222,7 @@ def test_rdb():
     section("§9.3-1/2 RDB 全量持久化")
     workdir = tempfile.mkdtemp(prefix="kvstore-rdb-")
     try:
-        srv = Server(workdir, PORT, full_persist=True, incremental=False)
+        srv = Server(workdir, PORT, full_persist=True, rocksdb=False)
         srv.start()
         try:
             with Client() as c:
@@ -243,7 +244,7 @@ def test_rdb():
         finally:
             srv.stop(hard=True)
 
-        srv = Server(workdir, PORT, full_persist=True, incremental=False)
+        srv = Server(workdir, PORT, full_persist=True, rocksdb=False)
         srv.start()
         try:
             with Client() as c:
@@ -266,7 +267,7 @@ def test_rdb():
         finally:
             srv.stop(hard=True)
 
-        srv = Server(workdir, PORT, full_persist=True, incremental=False)
+        srv = Server(workdir, PORT, full_persist=True, rocksdb=False)
         srv.start()
         try:
             with Client() as c:
@@ -278,45 +279,51 @@ def test_rdb():
         shutil.rmtree(workdir, ignore_errors=True)
 
 
-def test_aof():
-    section("§9.3-3 AOF 增量持久化（多值 push / BLPOP 改写）")
-    workdir = tempfile.mkdtemp(prefix="kvstore-aof-")
+def test_rocksdb():
+    section("§9.3-3 RocksDB 状态持久化（多值 push / BLPOP / FLUSHALL）")
+    workdir = tempfile.mkdtemp(prefix="kvstore-rocks-")
     try:
-        srv = Server(workdir, PORT, full_persist=False, incremental=True)
+        srv = Server(workdir, PORT, full_persist=False, rocksdb=True)
         srv.start()
         try:
             with Client() as c:
                 c.cmd("rpush", "q", "a", "b", "c")
-                check("AOF：BLPOP 弹出 a", c.cmd("blpop", "q", "5") == ["q", "a"])
+                check("RocksDB：BLPOP 弹出 a", c.cmd("blpop", "q", "5") == ["q", "a"])
                 c.cmd("rpush", "q", "d")
                 c.cmd("rpush", "m", *[str(i) for i in range(1, 19)])
-                check("AOF：写前 q = [b c d]",
+                check("RocksDB：写前 q = [b c d]",
                       c.cmd("lrange", "q", "0", "-1") == ["b", "c", "d"])
-                time.sleep(0.3)  # 等 io_uring 落盘
+                # SAVE 会触发 RocksDB compaction，顺便验证不影响状态
+                c.cmd("save")
         finally:
-            srv.stop(hard=True)
+            srv.stop(hard=True)  # kill -9：验证 WAL 崩溃恢复
 
-        aof = os.path.join(workdir, "log", "icr.aof")
-        raw = open(aof, "rb").read()
-        check("AOF 中不含 BLPOP", b"blpop" not in raw.lower(), "found blpop")
-        check("AOF 中出现 lpop 改写", b"lpop" in raw.lower(), "no lpop")
-        check("AOF 中保留多值 rpush", b"rpush" in raw.lower(), "no rpush")
-
-        srv = Server(workdir, PORT, full_persist=False, incremental=True)
+        srv = Server(workdir, PORT, full_persist=False, rocksdb=True)
         srv.start()
         try:
             with Client() as c:
-                check("AOF 重启后 q = [b c d]",
+                check("RocksDB 重启后 q = [b c d]",
                       c.cmd("lrange", "q", "0", "-1") == ["b", "c", "d"],
                       str(c.cmd("lrange", "q", "0", "-1")))
-                check("AOF 重启后已弹出的 a 不复活",
+                check("RocksDB 重启后已弹出的 a 不复活",
                       "a" not in (c.cmd("lrange", "q", "0", "-1") or []))
-                check("AOF 重启后 18 元素顺序完整",
+                check("RocksDB 重启后 18 元素顺序完整",
                       c.cmd("lrange", "m", "0", "-1") == [str(i) for i in range(1, 19)])
-                check("AOF 重启后 DBCOUNT list:2",
+                check("RocksDB 重启后 DBCOUNT list:2",
                       "list:2" in c.cmd("dbcount"), str(c.cmd("dbcount")))
-                # 回放后不应该有任何残留在阻塞态
-                check("回放后连接可正常阻塞并超时", c.cmd("blpop", "nokey", "1") is None)
+                check("重启后连接可正常阻塞并超时", c.cmd("blpop", "nokey", "1") is None)
+                c.cmd("flushall")
+                check("RocksDB FLUSHALL 后 list:0", "list:0" in c.cmd("dbcount"))
+        finally:
+            srv.stop(hard=True)
+
+        srv = Server(workdir, PORT, full_persist=False, rocksdb=True)
+        srv.start()
+        try:
+            with Client() as c:
+                check("RocksDB FLUSHALL 持久化：list:0",
+                      "list:0" in c.cmd("dbcount"), str(c.cmd("dbcount")))
+                check("RocksDB FLUSHALL 持久化：q 为空", c.cmd("llen", "q") == 0)
         finally:
             srv.stop(hard=True)
     finally:
@@ -329,7 +336,7 @@ def main():
         return 2
     print("List 持久化验收 @ port %d（bin=%s）" % (PORT, BIN))
     test_rdb()
-    test_aof()
+    test_rocksdb()
     print("\n============================================")
     print("PASS: %d   FAIL: %d" % (PASS, FAIL))
     if FAILED:

@@ -47,7 +47,7 @@ int uringAsyncWrite(int fd, void *buf, size_t len, off_t offset, asyncIoCb_t cb,
   // 准备异步写请求
   io_uring_prep_write(sqe, fd, buf, len, offset);
   io_uring_sqe_set_data(sqe, req);
-  /* 不设 IOSQE_ASYNC：内联执行保证 AOF 顺序；只入队，由 uringFlush() 统一提交 */
+  /* 不设 IOSQE_ASYNC：内联执行保证提交顺序；只入队，由 uringFlush() 统一提交 */
   return 0;
 }
 
@@ -124,17 +124,4 @@ void uringCleanup(void) {
     io_uring_queue_exit(&gRing);
     gInited = 0;
   }
-}
-
-// ====================== 回调函数示例（小驼峰） ======================
-// 修复后的回调函数
-void writeCallback(int res, void *data) {
-  // data 就是我们分配的堆内存 async_buf
-  char *asyncBuf = (char *)data;
-
-  if (res < 0) {
-    printf("[❌ 异步写入失败] 错误: %s\n", strerror(-res));
-  }
-  // ✅ 关键：释放异步IO的堆内存（必须做！）
-  free(asyncBuf);
 }

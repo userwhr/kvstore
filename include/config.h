@@ -10,16 +10,14 @@
 typedef struct {
   // 持久化
   int enable_full_persist;
-  int enable_incremental_persist;
 
-  // RocksDB 状态持久化（替代 AOF：按 key 保存最新状态，重复 SET 不产生冗余）
+  // RocksDB 状态持久化（按 key 保存最新状态，取代 AOF 命令日志）
   int enable_rocksdb;
   char rocksdb_path[256];
   int rocksdb_sync; // KVS_ROCKS_SYNC_NO / EVERYSEC / ALWAYS
 
   // 路径（固定大小，避免内存泄漏）
   char log_path[256];
-  char log_path_icr[256];
   // 数值配置
   int buffer_length;
 

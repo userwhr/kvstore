@@ -7,7 +7,7 @@
 - **多数据结构支持**：数组、红黑树、哈希表、跳表、列表（List）
 - **高性能**：基于 Epoll 的 Reactor 模型 + io_uring 异步 I/O（每轮事件循环批量提交，pipeline=160 时 QPS 提升约 70%）
 - **Redis 兼容**：完整 RESP 协议支持，可使用 `redis-cli` 连接
-- **持久化**：AOF（追加日志）和 RDB 快照
+- **持久化**：RocksDB 状态持久化（按 key 保存最新值，崩溃恢复）+ RDB 快照（SAVE / 主从全量同步）
 - **主从复制**：RDMA 全量同步 + eBPF XDP 增量同步
 - **内存优化**：集成 jemalloc 内存分配器
 - **Pipeline 支持**：批量命令执行，大幅提升吞吐量
@@ -30,7 +30,7 @@
 │  └──────────────┘  └──────────────┘  └──────────────────┘  │
 ├─────────────────────────────────────────────────────────────┤
 │  ┌──────────────┐  ┌──────────────┐  ┌──────────────────┐  │
-│  │   AOF/RDB    │  │   RDMA       │  │   eBPF/XDP       │  │
+│  │ RocksDB/RDB  │  │   RDMA       │  │   eBPF/XDP       │  │
 │  │   持久化     │  │   主从复制   │  │   增量同步       │  │
 │  └──────────────┘  └──────────────┘  └──────────────────┘  │
 └─────────────────────────────────────────────────────────────┘
@@ -204,21 +204,20 @@ FIFO 执行、无任务时不空转」的队列场景，可直接被 `redis-cli`
 
 ### 持久化与复制
 
-- **AOF**：`LPUSH/RPUSH/LPOP/RPOP` 原样写日志；`BLPOP/BRPOP` 写入 AOF 时
-  **改写为等价的 `LPOP key` / `RPOP key`**（Redis 行为），回放时不会阻塞；
-- **RDB**：新增 `list` 段，格式为 `[4B klen][4B 元素个数][key][4B elen][elem]...`，
-  元素按 head → tail 顺序写入，恢复时追加到尾部，顺序完整；
-- **FLUSHALL** 释放全部链表节点与索引；**DBCOUNT** 输出新增 `list:<n>`；
+- **RocksDB 状态持久化（默认开启）**：每个写命令在内存执行成功后按 key 写入 RocksDB
+  （编码 `type|klen|key[|pos]`），重复 `SET` 同一 key 只保留最新版本，不再按历史命令
+  堆积；启动时 `rocksdb_open()` 自动重放 WAL，再全量遍历逻辑 key 重建内存结构，
+  **不回放命令**。`SAVE` 会顺带触发一次全量 compaction 回收被覆盖的旧版本；
+  `ROCKSDB_SYNC` 支持 `no / everysec / always`，默认 `everysec`。RocksDB 与内存结构是
+  「durable mirror + 内存服务层」的关系。
+- **RDB 全量快照**：用于 `SAVE`、退出落盘和主从全量同步；`list` 段格式为
+  `[4B klen][4B 元素个数][key][4B elen][elem]...`，元素按 head → tail 顺序写入，
+  恢复时追加到尾部，顺序完整；
+- **FLUSHALL** 释放全部链表节点与索引，同时清空 RocksDB 状态库（DeleteRange）；
+  **DBCOUNT** 输出新增 `list:<n>`；
 - **主从**：全量同步走 RDB（含 list 段）；增量同步由 eBPF forwarder 按写命令白名单
   转发，8 条 list 命令已加入白名单；从节点上来自 Master 的复制连接遇到 BLPOP
   **不会阻塞**（避免复制流停摆；客户端直连从节点的 BLPOP 仍可正常阻塞）。
-- **RocksDB 状态持久化（可选，替代 AOF）**：`ENABLE_ROCKSDB_PERSIST yes` 后，每个写命令
-  在内存执行成功后按 key 写入 RocksDB（编码 `type|klen|key[|pos]`），重复 `SET` 同一 key
-  只保留最新版本，不再像 AOF 一样按历史命令堆积；启动时 `rocksdb_open()` 自动重放 WAL，
-  再全量遍历逻辑 key 重建内存结构，**不回放命令**。`SAVE` 会顺带触发一次全量 compaction
-  回收被覆盖的旧版本；`ROCKSDB_SYNC` 支持 `no / everysec / always`，默认 `everysec`。
-  打开后 AOF 写入与回放自动跳过（避免同一份数据写两遍），RocksDB 与内存结构是
-  「durable mirror + 内存服务层」的关系。
 
 ### 兼容性说明与已知差异
 
@@ -230,9 +229,9 @@ FIFO 执行、无任务时不空转」的队列场景，可直接被 `redis-cli`
    `LMOVE/RPOPLPUSH/BLMOVE/BRPOPLPUSH`、`LMPOP/BLMPOP`；
 4. `LRANGE` 单次响应受连接发送缓冲区剩余空间限制（约 4~9KB），超出时只返回能放下的
    前缀（返回的 `*count` 仍然合法），请用 `start/stop` 分批读取；
-5. 同时开启 RDB 与 AOF 时，重启会「先加载 RDB 再回放 AOF」，而 PUSH 不是幂等操作，
-   建议只开启一种持久化；仅有 AOF 时请使用干净的 AOF 文件；
-6. `FLUSHALL` 沿用既有行为不写入 AOF（AOF 模式下清空后请一并清理/轮转 AOF 文件）；
+5. 启动时以 RocksDB 为准；RDB 只用于 `SAVE` 和主从全量同步，不再参与启动恢复
+   （旧版本遗留的 AOF 文件不会再被读取，可以删除）；
+6. `FLUSHALL` 会同时清空 RocksDB 状态库，重启不会复活已删除数据；
 7. 主从复制走「XDP 抓包 + eBPF forwarder 转发原始命令」：`LPUSH/RPUSH/LPOP/RPOP`
    以及「有数据时立即返回的 BLPOP/BRPOP」可正常同步；但当 `BLPOP/BRPOP` 在 Master
    上真阻塞、随后被 PUSH 唤醒时，从节点只会应用那条 PUSH，**不会同步唤醒时的这次弹出**，
@@ -251,7 +250,7 @@ ENABLE_LIST yes   # 默认开启；关闭后 list 命令返回 -ERR list storage
 ```bash
 make list-unit        # list.c 单元测试（100 万次 push/pop）
 make list-unit-asan   # 同上，ASAN + LeakSanitizer 无泄漏
-make test-list        # 一键验收：功能/并发/阻塞 + RDB/AOF 持久化 + Redis 差分
+make test-list        # 一键验收：功能/并发/阻塞 + RDB/RocksDB 持久化 + Redis 差分
 python3 test/test_list_acceptance.py 6390   # 也可对已启动的服务单独跑
 ```
 
@@ -345,7 +344,7 @@ kvstore/
 │   ├── benchmark_pipeline.c # Pipeline 测试
 │   ├── test_list_unit.c     # list.c 单元测试（可 ASAN）
 │   ├── test_list_acceptance.py # List 功能/并发/阻塞验收（T01~T13）
-│   ├── test_list_persist.py    # List RDB/AOF 持久化验收
+│   ├── test_list_persist.py    # List RDB/RocksDB 持久化验收
 │   ├── test_list_vs_redis.py   # 与真实 Redis 的 List 行为差分对比
 │   └── ...
 ├── scripts/              # 辅助脚本
@@ -369,7 +368,7 @@ kvstore/
 
 ---
 
-## 三、AOF 的性能对比
+## 三、AOF 的性能对比（历史数据：AOF 已被 RocksDB 取代）
 
 > 测试条件：单连接（c=1），无 pipeline（P=1）
 > 目的：对比增量持久化/AOF 开关对性能的影响
@@ -380,6 +379,8 @@ kvstore/
 | kvstore 开启 AOF | 1,884 | 0.4592 ms | -7.6% |
 | Redis AOF 关闭 | 1,877 | 0.3126 ms | 基准 |
 | Redis AOF 开启 | 1,620 | 0.3413 ms | -13.7% |
+
+> 注：AOF 持久化路径已移除（改由 RocksDB 状态库承担），本表仅保留改造前的历史数据。
 
 ## 四、Pipeline 性能测试
 
@@ -523,9 +524,9 @@ kvstore/
 > - sendfile 速度接近网络带宽极限，性能优秀
 > - Soft-RoCE 是内核软件实现的 RDMA，相比真 RDMA 硬件（InfiniBand）性能仍有差距差距
 
-## 九、io_uring 批量提交优化
+## 九、io_uring 批量提交优化（历史；现在只用于 RDB 异步写）
 
-> 背景：原先 `uringAsyncWrite()` 每写一条 AOF 就调用一次 `io_uring_submit()`，
+> 背景（AOF 已移除，以下为历史记录）：原先 `uringAsyncWrite()` 每写一条 AOF 就调用一次 `io_uring_submit()`，
 > 一条写命令对应一次 `io_uring_enter`，io_uring 的攒批能力完全没有用上。
 
 ### 9.1 改动
@@ -535,17 +536,15 @@ kvstore/
 | `src/io_uringTodesk.c` | `uringAsyncWrite` / `uringAsyncFsync` 只把 SQE 写进共享环，不再提交；新增 `uringFlush()` |
 | `src/reactor.c` | 每轮 `epoll_wait` 事件处理结束后统一 `uringFlush()` + `uringProcessCqes()` |
 | `src/traversal.c` | RDB 落盘后立即 flush |
-| `main.c` | 信号处理退出前 flush，避免丢掉最后一批 AOF |
-| 提交标志 | 去掉 `IOSQE_ASYNC`：内联执行严格按 SQ 顺序，AOF 不再乱序，同时省一次 io-wq 上下文切换 |
+| `main.c` | 信号处理退出前 flush 未提交的 io_uring 请求（RDB） |
+| 提交标志 | 去掉 `IOSQE_ASYNC`：内联执行严格按 SQ 顺序，提交不再乱序，同时省一次 io-wq 上下文切换 |
 
 效果：20000 条 `SET`（pipeline=100）的 `io_uring_enter` 从 20000 次降到 **200 次**。
 
-> 注：v1.1.0 之后 AOF 改为 WAL —— 必须先 `uringFlush()` 把记录提交给内核，
-> 再去改内存，因此 AOF 路径恢复为每条写命令一次 submit，不再是 200 次；
-> 批量提交现在主要作用于 RDB / 非 WAL 路径。下面的 AOF 性能数据采集于
-> WAL 改造之前。
+> 注：AOF 路径已经移除；现在 `io_uring` 只用于 RDB 大块快照的异步落盘，
+> 批量提交（`uringFlush()`）作用于 RDB 路径。下面的数据是 AOF 时代的记录。
 
-### 9.2 与 Redis 的对比（AOF 开启）
+### 9.2 与 Redis 的对比（历史数据：AOF 已移除）
 
 > 测试条件：同一台 4 vCPU 虚拟机、本机 loopback、同一个 `redis-benchmark` 客户端、单连接（c=1）
 > 三个进程同时存活、交替压测；kvstore 与 Redis 8.0 均开启 AOF
@@ -564,34 +563,17 @@ kvstore/
 - pipeline=1 时两者基本一样（本来就没有可攒的批，一条命令一次 enter）；
 - pipeline 越深收益越大：pipeline=160 时 **+75%**，与 Redis 的差距从 0.37x 拉近到 0.65x。
 
-### 9.3 AOF 开关的影响（pipeline=160）
+### 9.3 历史结论（AOF 时代）
 
-| 引擎 | AOF 关闭 | AOF 开启 | AOF 带来的降幅 |
-|------|---------:|---------:|---------------:|
-| kvstore（优化后） | ~2,000,000 | ~635,000 | **-68%** |
-| Redis 8.0 | ~1,710,000 | ~972,000 | -43% |
+> AOF 路径已经移除，以下只作为当时的记录：
 
-- 不开 AOF 时，kvstore 的请求路径比 Redis 快 **约 17%**；
-- 开 AOF 后只有 Redis 的 **约 65%**——瓶颈仍然落在 AOF 写入路径上。
-
-### 9.4 结论
-
-- 批量提交对高 pipeline 有效：pipeline=160 时从 36.3 万提升到 63.5 万 QPS（**+75%**），
-  `io_uring_enter` 次数从 20000 降到 200（两个数量级）；
-- AOF 改为 WAL 后不再走"每轮一次 submit"：写命令先落 AOF 再改内存，
-  durability 优先，AOF 路径的性能会低于上表（上表为改造前数据）；
-- 仍落后 Redis：每条命令都做一次 `malloc` + `memcpy` + 一个 SQE，
-  而 Redis 是把记录追加到内存 `aof_buf`，每轮事件循环只 `write` 一次；
-- 下一步：把 AOF 攒成内存缓冲区、一轮一次 `writev`，预计可抹平剩余约 35% 的差距。
-
-> 注：第四节的历史 pipeline 数据采集于不同客户端参数/环境，本节是当前构建的重新测量，两者不可直接比较。
-
-### 9.5 已知限制
-
-- AOF 走 buffered write，**未做 fsync**：进程崩溃不会丢已提交的记录（数据在 page cache），
-  但主机掉电/内核崩溃可能丢失最多约 30 秒的脏页；
-- `uringAsyncWrite` 在环满且 flush 后仍拿不到 SQE 时返回 `-EBUSY`，
-  当前调用方会丢弃该条 AOF 记录，尚未实现重试队列。
+- pipeline=160 时批量提交把 QPS 从 36.3 万提升到 63.5 万（**+75%**），
+  `io_uring_enter` 从 20000 降到 200；
+- 但 AOF 改成 WAL 后恢复为每条命令一次 submit，开 AOF 相比关闭下降约 68%，
+  瓶颈完全落在 AOF 写入路径；
+- 后续对比发现：这种「小记录顺序追加」场景下 `writev`/`write` 明显快于
+  io_uring 每命令提交（详见 AOF vs RocksDB 的压测记录）。这也是最终放弃
+  AOF/io_uring 方案、改用 RocksDB 状态库的原因之一。
 
 ## 十、IO 线程池与 array 索引扩容（FEAT-002）
 
@@ -605,11 +587,11 @@ Redis。本特性把 **recv + 解析** 拆到多个 IO 线程，**命令执行 /
 IO worker 0..N-1 : recv() → 批量解析 RESP → 结果写进各自固定缓冲区
         │ barrier（fork-join）
         ▼
-主线程           : 按连接顺序逐条执行 → 改数据结构 / AOF / 复制 backlog → 写响应
+主线程           : 按连接顺序逐条执行 → 改数据结构 / RocksDB / 复制 backlog → 写响应
 ```
 
 - 每个连接一轮内只属于一个 IO 线程，执行严格保序；BLPOP/BRPOP、复制交接
-  暂停屏障、AOF/repl 的写入顺序语义不变；
+  暂停屏障、RocksDB/复制 backlog 的写入顺序语义不变；
 - 解析器不碰全局 token 池：token 连续拷贝进每线程 1MB arena，热路径零
   `malloc`、零全局锁；
 - 一轮内解析预算（1024 条命令 / 20480 个 token）用尽时，剩余数据由主线程

@@ -14,41 +14,41 @@
 
 // 文件恢复指令枚举（和你的网络指令一一对应）
 enum {
-  FILE_CMD_START = 0, // 指令起始位
+  APPLY_CMD_START = 0, // 指令起始位
 
   // 数组结构指令
-  FILE_SET = FILE_CMD_START,
-  FILE_DEL,
-  FILE_MOD,
+  APPLY_SET = APPLY_CMD_START,
+  APPLY_DEL,
+  APPLY_MOD,
 
   // 红黑树结构指令
-  FILE_RSET,
-  FILE_RDEL,
-  FILE_RMOD,
+  APPLY_RSET,
+  APPLY_RDEL,
+  APPLY_RMOD,
 
   // 哈希表结构指令
-  FILE_HSET,
-  FILE_HDEL,
-  FILE_HMOD,
+  APPLY_HSET,
+  APPLY_HDEL,
+  APPLY_HMOD,
 
   // 跳表结构指令
-  FILE_SKSET,
-  FILE_SKDEL,
-  FILE_SKMOD,
+  APPLY_SKSET,
+  APPLY_SKDEL,
+  APPLY_SKMOD,
 
   // List 结构指令（FEAT-001）
-  FILE_LPUSH,
-  FILE_RPUSH,
-  FILE_LPOP,
-  FILE_RPOP,
+  APPLY_LPUSH,
+  APPLY_RPUSH,
+  APPLY_LPOP,
+  APPLY_RPOP,
 
-  /* 复制表补充：AOF 不写 FLUSHALL，但同步表里可能出现 */
-  FILE_FLUSHALL,
+  /* 复制表里可能出现 FLUSHALL */
+  APPLY_FLUSHALL,
 
-  FILE_CMD_MAX // 指令总数（用于循环匹配）
+  APPLY_CMD_MAX // 指令总数（用于循环匹配）
 };
 // 【必须配套】指令名称数组（和上面枚举一一对应）
-const char *file_command[] = {"set",  "del",   "mod",   "rset",
+const char *apply_command[] = {"set",  "del",   "mod",   "rset",
                               "rdel", "rmod",  "hset",  "hdel",
                               "hmod", "skset", "skdel", "skmod",
                               "lpush", "rpush", "lpop",  "rpop",
@@ -134,18 +134,18 @@ int map_file_to_struct(file_content_t *fc) {
 
   return 0;
 }
-/* 执行从 mmap 恢复的 SET/DEL/MOD（无回包、不写持久化） */
-static int mmapProtocal(char *tokens[], int token_cnt) {
+/* 执行同步表/回放命令（无回包、不写持久化） */
+static int apply_command_tokens(char *tokens[], int token_cnt) {
   // 安全校验
   if (tokens == NULL || tokens[0] == NULL || token_cnt < 1) {
-    fprintf(stderr, "mmap恢复：无效指令参数\n");
+    fprintf(stderr, "命令应用：无效指令参数\n");
     return -1;
   }
 
   // 匹配指令类型（完全复用你的协议逻辑）
-  int cmd = FILE_CMD_START;
-  for (cmd = FILE_CMD_START; cmd < FILE_CMD_MAX; cmd++) {
-    if (strcasecmp(tokens[0], file_command[cmd]) == 0) {
+  int cmd = APPLY_CMD_START;
+  for (cmd = APPLY_CMD_START; cmd < APPLY_CMD_MAX; cmd++) {
+    if (strcasecmp(tokens[0], apply_command[cmd]) == 0) {
       break;
     }
   }
@@ -153,53 +153,53 @@ static int mmapProtocal(char *tokens[], int token_cnt) {
   // 仅执行内存操作，无持久化、无响应回发
   switch (cmd) {
   // 数组：SET/DEL/MOD
-  case FILE_SET:
+  case APPLY_SET:
     array_set(global_array, tokens[1], tokens[2]);
     break;
-  case FILE_DEL:
+  case APPLY_DEL:
     array_del(global_array, tokens[1]);
     break;
-  case FILE_MOD:
+  case APPLY_MOD:
     array_mod(global_array, tokens[1], tokens[2]);
     break;
 
   // 红黑树：RSET/RDEL/RMOD
-  case FILE_RSET:
+  case APPLY_RSET:
     rbtree_set(global_rbtree, tokens[1], tokens[2]);
     break;
-  case FILE_RDEL:
+  case APPLY_RDEL:
     rbtree_del(global_rbtree, tokens[1]);
     break;
-  case FILE_RMOD:
+  case APPLY_RMOD:
     rbtree_mod(global_rbtree, tokens[1], tokens[2]);
     break;
 
   // 哈希表：HSET/HDEL/HMOD
-  case FILE_HSET:
+  case APPLY_HSET:
     hash_set(global_hash, tokens[1], tokens[2]);
     break;
-  case FILE_HDEL:
+  case APPLY_HDEL:
     hash_del(global_hash, tokens[1]);
     break;
-  case FILE_HMOD:
+  case APPLY_HMOD:
     hash_mod(global_hash, tokens[1], tokens[2]);
     break;
 
   // 跳表：SKSET/SKDEL/SKMOD
-  case FILE_SKSET:
+  case APPLY_SKSET:
     skiplist_set(global_skiplist, tokens[1], tokens[2]);
     break;
-  case FILE_SKDEL:
+  case APPLY_SKDEL:
     skiplist_del(global_skiplist, tokens[1]);
     break;
-  case FILE_SKMOD:
+  case APPLY_SKMOD:
     skiplist_mod(global_skiplist, tokens[1], tokens[2]);
     break;
 
   // List（FEAT-001）：LPUSH/RPUSH 多参数循环插入
-  case FILE_LPUSH:
-  case FILE_RPUSH: {
-    int left = (cmd == FILE_LPUSH);
+  case APPLY_LPUSH:
+  case APPLY_RPUSH: {
+    int left = (cmd == APPLY_LPUSH);
     if (token_cnt < 3 || global_list == NULL) break;
     for (int i = 2; i < token_cnt; i++) {
       if (tokens[i])
@@ -208,16 +208,16 @@ static int mmapProtocal(char *tokens[], int token_cnt) {
     break;
   }
   // 弹出并丢弃：按记录的方向弹出
-  case FILE_LPOP:
-  case FILE_RPOP: {
-    int left = (cmd == FILE_LPOP);
+  case APPLY_LPOP:
+  case APPLY_RPOP: {
+    int left = (cmd == APPLY_LPOP);
     if (token_cnt < 2 || global_list == NULL) break;
     free(list_pop(global_list, tokens[1], left, NULL));
     break;
   }
 
-  /* 全量/增量复制表可能出现 FLUSHALL（AOF 不写，但状态确实变了） */
-  case FILE_FLUSHALL: {
+  /* 全量/增量复制表可能出现 FLUSHALL */
+  case APPLY_FLUSHALL: {
     if (g_config.enable_array) {
       array_destory(global_array);
       array_creat(global_array);
@@ -242,7 +242,7 @@ static int mmapProtocal(char *tokens[], int token_cnt) {
   }
 
   default:
-    fprintf(stderr, "mmap恢复：不支持的指令 -> %s\n", tokens[0]);
+    fprintf(stderr, "命令应用：不支持的指令 -> %s\n", tokens[0]);
     break;
   }
 
@@ -276,11 +276,11 @@ void free_file_content(file_content_t *fc) {
   printf("✅ 资源释放完成\n");
 }
 
-/* 读取 mmap 中的 RESP 命令并逐条执行；返回 0 成功，-1 失败 */
-int AOF_commands_from_mmap(file_content_t *fc) {
+/* 逐条解析 RESP 命令流并应用到存储引擎；返回 0 成功，-1 失败 */
+int kvs_apply_commands(file_content_t *fc) {
   // 空文件直接返回
   if (fc->file_size == 0 || fc->file_data == NULL) {
-    printf("NO CMD IN AOF\n");
+    printf("NO CMD TO APPLY\n");
     return 0;
   }
 
@@ -317,7 +317,7 @@ int AOF_commands_from_mmap(file_content_t *fc) {
     for (int i = 0; i < paramCnt; i++)
       tokens[i + 1] = params[i];
 
-    mmapProtocal(tokens, paramCnt + 1);
+    apply_command_tokens(tokens, paramCnt + 1);
 
     free(cmd);
     for (int i = 0; i < paramCnt; i++)

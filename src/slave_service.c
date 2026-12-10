@@ -14,7 +14,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-/* 同步表的应用回调：交给 AOF 命令解析器逐条执行 */
+/* 同步表的应用回调：把命令流逐条应用到存储引擎 */
 static int apply_table_blob(const char *blob, size_t len, void *ctx) {
   (void)ctx;
 
@@ -24,7 +24,7 @@ static int apply_table_blob(const char *blob, size_t len, void *ctx) {
   fc.file_data = (char *)blob;
   fc.file_size = len;
 
-  return AOF_commands_from_mmap(&fc);
+  return kvs_apply_commands(&fc);
 }
 
 int start_slave(void) {
