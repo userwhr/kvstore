@@ -118,7 +118,7 @@ int resp_buf_len = 0;
 /* 写指令列表（与 eBPF 内核态保持一致） */
 static const char *write_cmds[] = {
     "set",  "del",   "mod",   "rset",  "rdel",   "rmod",
-    "hset", "hdel",  "hmod",  "skset", "skdel",  "skmod",
+    "skset", "skdel",  "skmod",
     /* List（FEAT-001）：POP 同样会改变数据，必须转发 */
     "lpush", "rpush", "lpop", "rpop",  "blpop",  "brpop",
 };

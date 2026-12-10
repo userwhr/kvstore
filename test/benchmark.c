@@ -7,7 +7,7 @@
  *   ./benchmark -t set -n 100000 -c 50 -q
  *   ./benchmark -t get -n 100000 -c 100
  *   ./benchmark -t set,get,del -n 50000 -c 20
- *   ./benchmark -t hset,rset,skset -n 100000 -c 100 -q
+ *   ./benchmark -t set,rset,skset -n 100000 -c 100 -q
  */
 
 #include <stdio.h>
@@ -41,8 +41,6 @@ typedef enum {
     CMD_SET, CMD_GET, CMD_DEL, CMD_MOD, CMD_EXIST,
     /* rbtree */
     CMD_RSET, CMD_RGET, CMD_RDEL, CMD_RMOD, CMD_REXIST,
-    /* hash */
-    CMD_HSET, CMD_HGET, CMD_HDEL, CMD_HMOD, CMD_HEXIST,
     /* skiplist */
     CMD_SKSET, CMD_SKGET, CMD_SKDEL, CMD_SKMOD, CMD_SKEXIST,
     /* special */
@@ -53,7 +51,6 @@ typedef enum {
 static const char *cmd_names[] = {
     "set",   "get",     "del",   "mod",   "exist",
     "rset",  "rget",    "rdel",  "rmod",  "rexist",
-    "hset",  "hget",    "hdel",  "hmod",  "hexist",
     "skset", "skget",   "skdel", "skmod", "skexist",
     "echo",
 };
@@ -136,15 +133,15 @@ static int send_cmd(conn_t *c, cmd_type_t type, int key_idx) {
     snprintf(key, sizeof(key), "key%d", key_idx);
     snprintf(val, sizeof(val), "%d", key_idx);
 
-    /* set/rset/hset/skset/mod/rmod/hmod/skmod 需要 value，其余只需 key */
+    /* set/rset/skset/mod/rmod/skmod 需要 value，其余只需 key */
     switch (type) {
-    case CMD_SET:  case CMD_RSET:  case CMD_HSET:  case CMD_SKSET:
-    case CMD_MOD:  case CMD_RMOD:  case CMD_HMOD:  case CMD_SKMOD:
+    case CMD_SET:  case CMD_RSET:  case CMD_SKSET:
+    case CMD_MOD:  case CMD_RMOD:  case CMD_SKMOD:
         len = encode_resp(buf, sizeof(buf), cmd_names[type], key, val);
         break;
-    case CMD_GET:  case CMD_RGET:  case CMD_HGET:  case CMD_SKGET:
-    case CMD_DEL:  case CMD_RDEL:  case CMD_HDEL:  case CMD_SKDEL:
-    case CMD_EXIST: case CMD_REXIST: case CMD_HEXIST: case CMD_SKEXIST:
+    case CMD_GET:  case CMD_RGET:  case CMD_SKGET:
+    case CMD_DEL:  case CMD_RDEL:  case CMD_SKDEL:
+    case CMD_EXIST: case CMD_REXIST: case CMD_SKEXIST:
         len = encode_resp(buf, sizeof(buf), cmd_names[type], key, NULL);
         break;
     case CMD_ECHO:
@@ -406,15 +403,14 @@ static void usage(const char *prog) {
     printf("  -t <命令>     测试命令，逗号分隔 (默认: set)\n");
     printf("  -q            安静模式，只输出 QPS\n");
     printf("\n命令列表:\n");
-    printf("  array:     set, get, del, mod, exist\n");
+    printf("  kv(hash):  set, get, del, mod, exist\n");
     printf("  rbtree:    rset, rget, rdel, rmod, rexist\n");
-    printf("  hash:      hset, hget, hdel, hmod, hexist\n");
     printf("  skiplist:  skset, skget, skdel, skmod, skexist\n");
     printf("  echo:      echo\n");
     printf("\n示例:\n");
     printf("  %s -t set -n 100000 -c 50 -q\n", prog);
     printf("  %s -t set,get,del -n 50000 -c 20\n", prog);
-    printf("  %s -t hset,rset,skset -n 100000 -c 100 -q\n", prog);
+    printf("  %s -t set,rset,skset -n 100000 -c 100 -q\n", prog);
 }
 
 /* ── 解析命令列表 ── */

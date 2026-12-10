@@ -1,5 +1,6 @@
 #ifndef _HASH_H
 #define _HASH_H
+#define ENABLE_KEY_POINTER 1
 #define MAX_KEY_LEN 128
 #define MAX_VALUE_LEN 512
 #define DEFAULT_TABLE_SIZE 1024

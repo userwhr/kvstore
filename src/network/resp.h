@@ -62,7 +62,6 @@ void respBatchReset(resp_batch_t *b);
 int respParseBatch(const char *buf, int len, resp_batch_t *b);
 
 typedef enum {
-  STORE_ARRAY,
   STORE_RBTREE,
   STORE_HASH,
   STORE_SKIPLIST,

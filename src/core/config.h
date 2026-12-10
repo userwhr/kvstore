@@ -23,7 +23,6 @@ typedef struct {
 
   // 存储引擎
   int enable_rbtree;
-  int enable_array;
   int enable_hash;
   int enable_skiplist;
   int enable_list; // List（FEAT-001）

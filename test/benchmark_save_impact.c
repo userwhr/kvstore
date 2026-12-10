@@ -41,11 +41,6 @@ typedef enum {
   CMD_RDEL,
   CMD_RMOD,
   CMD_REXIST,
-  CMD_HSET,
-  CMD_HGET,
-  CMD_HDEL,
-  CMD_HMOD,
-  CMD_HEXIST,
   CMD_SKSET,
   CMD_SKGET,
   CMD_SKDEL,
@@ -57,8 +52,8 @@ typedef enum {
 
 static const char *cmd_names[] = {
     "set",    "get",   "del",    "mod",   "exist", "rset",    "rget",
-    "rdel",   "rmod",  "rexist", "hset",  "hget",  "hdel",    "hmod",
-    "hexist", "skset", "skget",  "skdel", "skmod", "skexist", "echo",
+    "rdel",   "rmod",  "rexist", "skset", "skget", "skdel",    "skmod",
+    "skexist", "echo",
 };
 
 /* ── 统计信息 ── */
@@ -79,9 +74,9 @@ static double g_save_latency_min = 1e9;
 static int cmd_needs_val(const char *cmd) {
   /* 只有写命令需要 val，读/删除命令不需要 */
   return strcmp(cmd, "set") == 0 || strcmp(cmd, "rset") == 0 ||
-         strcmp(cmd, "hset") == 0 || strcmp(cmd, "skset") == 0 ||
+         strcmp(cmd, "skset") == 0 ||
          strcmp(cmd, "mod") == 0 || strcmp(cmd, "rmod") == 0 ||
-         strcmp(cmd, "hmod") == 0 || strcmp(cmd, "skmod") == 0;
+         strcmp(cmd, "skmod") == 0;
 }
 
 /* ── RESP 编码 ── */
@@ -352,14 +347,13 @@ static void usage(const char *prog) {
   printf("  -s <间隔>       每隔多少个命令发送一次 save (默认: 1000)\n");
   printf("  -t <命令>       测试命令 (默认: set)\n");
   printf("\n命令列表:\n");
-  printf("  array:     set, get, del, mod, exist\n");
+  printf("  kv(hash):  set, get, del, mod, exist\n");
   printf("  rbtree:    rset, rget, rdel, rmod, rexist\n");
-  printf("  hash:      hset, hget, hdel, hmod, hexist\n");
   printf("  skiplist:  skset, skget, skdel, skmod, skexist\n");
   printf("  echo:      echo\n");
   printf("\n示例:\n");
   printf("  %s -t set -n 10000 -s 1000\n", prog);
-  printf("  %s -t hset -n 10000 -s 500 -H 192.168.5.17 -p 2000\n", prog);
+  printf("  %s -t set -n 10000 -s 500 -H 192.168.5.17 -p 2000\n", prog);
   printf(
       "  %s -t echo -n 50000 -s 2000 -H 192.168.5.18 -b 192.168.5.17 -p 6379\n",
       prog);

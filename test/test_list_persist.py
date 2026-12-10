@@ -135,7 +135,6 @@ class Server(object):
         conf.append("ROCKSDB_SYNC everysec")
         conf.append("BUFFER_LENGTH 10240")
         conf.append("ENABLE_RBTREE yes")
-        conf.append("ENABLE_ARRAY yes")
         conf.append("ENABLE_HASH yes")
         conf.append("ENABLE_SKIPLIST yes")
         conf.append("ENABLE_LIST yes")

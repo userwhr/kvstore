@@ -79,12 +79,10 @@ int matchCommand(const char *cmd, StoreType *type) {
     *type = STORE_LIST;
   else if (idx >= KVS_CMD_SKSET && idx <= KVS_CMD_SKEXIST)
     *type = STORE_SKIPLIST;
-  else if (idx >= KVS_CMD_HSET && idx <= KVS_CMD_HEXIST)
-    *type = STORE_HASH;
   else if (idx >= KVS_CMD_RSET && idx <= KVS_CMD_REXIST)
     *type = STORE_RBTREE;
   else
-    *type = STORE_ARRAY;
+    *type = STORE_HASH;
   return idx;
 }
 

@@ -1,4 +1,3 @@
-#include "array.h"
 #include "config.h"
 #include "hash.h"
 #include "iouringTodesk.h"
@@ -14,7 +13,6 @@
 #include <string.h>
 #include <unistd.h>
 
-extern kvs_array_t *global_array;
 extern kvs_rbtree_t *global_rbtree;
 extern kvs_hash_t *global_hash;
 extern kvs_skiplist_t *global_skiplist;
@@ -30,45 +28,6 @@ static char *safe_strdup(const char *str) {
     strcpy(new_str, str);
   }
   return new_str;
-}
-
-// 数组遍历（无修改，稳定）
-KvInf_t *traverse_array(void) {
-  if (!g_config.enable_array || !global_array)
-    return NULL;
-  KvInf_t *inf = (KvInf_t *)malloc(sizeof(KvInf_t));
-  if (!inf)
-    return NULL;
-  inf->type_name = "array";
-  inf->count = global_array->total;
-  if (inf->count == 0) {
-    inf->key = NULL;
-    inf->value = NULL;
-    return inf;
-  }
-  inf->key = (char **)malloc(sizeof(char *) * inf->count);
-  inf->value = (char **)malloc(sizeof(char *) * inf->count);
-  if (!inf->key || !inf->value) {
-    free(inf->key);
-    free(inf->value);
-    free(inf);
-    return NULL;
-  }
-  for (int i = 0; i < inf->count; i++) {
-    inf->key[i] = safe_strdup(global_array->table[i].key);
-    inf->value[i] = safe_strdup(global_array->table[i].value);
-    if (!inf->key[i] || !inf->value[i]) {
-      for (int j = 0; j < i; j++) {
-        free(inf->key[j]);
-        free(inf->value[j]);
-      }
-      free(inf->key);
-      free(inf->value);
-      free(inf);
-      return NULL;
-    }
-  }
-  return inf;
 }
 
 // 红黑树遍历回调（修复：扩容失败直接return，杜绝越界）
@@ -377,20 +336,6 @@ rdb_snapshot_t *rdb_snapshot_build(void) {
   if (buf.err) {
     perror("[RDB] malloc buffer failed");
     return NULL;
-  }
-
-  // 数组
-  if (g_config.enable_array) {
-    KvInf_t *inf = traverse_array();
-    if (!inf)
-      goto fail;
-    char header[64];
-    int hlen = sprintf(header, "array %d\n", inf->count);
-    rdb_buf_ensure(&buf, hlen);
-    rdb_buf_write(&buf, header, hlen);
-    for (int i = 0; i < inf->count; i++)
-      rdb_buf_kv(&buf, inf->key[i], inf->value[i]);
-    free_kvinf(inf);
   }
 
   // 红黑树
