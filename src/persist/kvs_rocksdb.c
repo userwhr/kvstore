@@ -339,7 +339,7 @@ int kvs_rocks_load_all(void) {
     return -1;
   }
 
-  uint64_t n_array = 0, n_rbtree = 0, n_hash = 0, n_skip = 0;
+  uint64_t n_rbtree = 0, n_hash = 0, n_skip = 0;
   uint64_t n_list_key = 0, n_list_elem = 0, n_unknown = 0;
   uint64_t t0 = now_ms();
 
@@ -376,22 +376,17 @@ int kvs_rocks_load_all(void) {
     }
 
     switch (type) {
-    case KVS_RS_ARRAY:
-      if (g_config.enable_array && global_array) {
-        array_set(global_array, name, val);
-        n_array++;
+    case 1: /* 旧版 array 数据，并入 hash */
+    case KVS_RS_HASH:
+      if (g_config.enable_hash && global_hash) {
+        hash_set(global_hash, name, val);
+        n_hash++;
       }
       break;
     case KVS_RS_RBTREE:
       if (g_config.enable_rbtree && global_rbtree) {
         rbtree_set(global_rbtree, name, val);
         n_rbtree++;
-      }
-      break;
-    case KVS_RS_HASH:
-      if (g_config.enable_hash && global_hash) {
-        hash_set(global_hash, name, val);
-        n_hash++;
       }
       break;
     case KVS_RS_SKIPLIST:
@@ -422,9 +417,9 @@ int kvs_rocks_load_all(void) {
   }
 
   rocksdb_iter_destroy(it);
-  printf("[ROCKSDB] loaded in %llu ms: array=%llu rbtree=%llu hash=%llu "
+  printf("[ROCKSDB] loaded in %llu ms: rbtree=%llu hash=%llu "
          "skiplist=%llu list=%llu keys/%llu elems, skipped=%llu\n",
-         (unsigned long long)(now_ms() - t0), (unsigned long long)n_array,
+         (unsigned long long)(now_ms() - t0),
          (unsigned long long)n_rbtree, (unsigned long long)n_hash,
          (unsigned long long)n_skip, (unsigned long long)n_list_key,
          (unsigned long long)n_list_elem, (unsigned long long)n_unknown);

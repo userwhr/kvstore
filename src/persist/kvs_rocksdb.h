@@ -7,7 +7,6 @@
 #include <stdint.h>
 
 typedef enum {
-  KVS_RS_ARRAY = 1,
   KVS_RS_RBTREE = 2,
   KVS_RS_HASH = 3,
   KVS_RS_SKIPLIST = 4,

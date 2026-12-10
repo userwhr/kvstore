@@ -86,12 +86,6 @@ enum {
   KVS_CMD_RDEL,
   KVS_CMD_RMOD,
   KVS_CMD_REXIST,
-  // hash
-  KVS_CMD_HSET,
-  KVS_CMD_HGET,
-  KVS_CMD_HDEL,
-  KVS_CMD_HMOD,
-  KVS_CMD_HEXIST,
   // skiplist
   KVS_CMD_SKSET,
   KVS_CMD_SKGET,

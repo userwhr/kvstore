@@ -4,7 +4,7 @@
 
 ## 特性
 
-- **多数据结构支持**：数组、红黑树、哈希表、跳表、列表（List）
+- **数据结构**：哈希表（主 KV：SET/GET/DEL/MOD/EXIST）+ 红黑树 + 跳表 + 列表（List）
 - **高性能**：基于 Epoll 的 Reactor 模型 + io_uring 异步 I/O（每轮事件循环批量提交，pipeline=160 时 QPS 提升约 70%）
 - **Redis 兼容**：完整 RESP 协议支持，可使用 `redis-cli` 连接
 - **持久化**：RocksDB 状态持久化（按 key 保存最新值，崩溃恢复）+ RDB 快照（SAVE / 主从全量同步）
@@ -18,9 +18,9 @@
 ┌─────────────────────────────────────────────────────────────┐
 │                      KVStore Master                         │
 ├─────────────────────────────────────────────────────────────┤
-│  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐   │
-│  │  Array   │  │  RBTree  │  │   Hash   │  │ Skiplist │   │
-│  └──────────┘  └──────────┘  └──────────┘  └──────────┘   │
+│  ┌──────────┐  ┌────────────────┐  ┌──────────┐           │
+│  │  RBTree  │  │  Hash (主 KV)  │  │ Skiplist │           │
+│  └──────────┘  └────────────────┘  └──────────┘           │
 ├─────────────────────────────────────────────────────────────┤
 │                      存储引擎层                              │
 ├─────────────────────────────────────────────────────────────┤
@@ -40,9 +40,8 @@
 
 | 类别 | 命令 |
 |------|------|
-| **字符串** | `SET`, `GET`, `DEL`, `MOD`, `EXIST` |
+| **主 KV（hash）** | `SET`, `GET`, `DEL`, `MOD`, `EXIST` |
 | **红黑树** | `RSET`, `RGET`, `RDEL`, `RMOD`, `REXIST` |
-| **哈希表** | `HSET`, `HGET`, `HDEL`, `HMOD`, `HEXIST` |
 | **跳表** | `SKSET`, `SKGET`, `SKDEL`, `SKMOD`, `SKEXIST` |
 | **列表/队列** | `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `BLPOP`, `BRPOP`, `LLEN`, `LRANGE` |
 | **工具命令** | `SAVE`, `FLUSHALL`, `DBCOUNT`, `ECHO`, `COMMAND`, `SYNC` |
@@ -214,7 +213,7 @@ FIFO 执行、无任务时不空转」的队列场景，可直接被 `redis-cli`
   `[4B klen][4B 元素个数][key][4B elen][elem]...`，元素按 head → tail 顺序写入，
   恢复时追加到尾部，顺序完整；
 - **FLUSHALL** 释放全部链表节点与索引，同时清空 RocksDB 状态库（DeleteRange）；
-  **DBCOUNT** 输出新增 `list:<n>`；
+  **DBCOUNT** 输出 `rbtree:<n> hash:<n> skiplist:<n> list:<n> total:<n>`；
 - **主从**：全量同步走 RDB（含 list 段）；增量同步由 eBPF forwarder 按写命令白名单
   转发，8 条 list 命令已加入白名单；从节点上来自 Master 的复制连接遇到 BLPOP
   **不会阻塞**（避免复制流停摆；客户端直连从节点的 BLPOP 仍可正常阻塞）。
@@ -289,7 +288,7 @@ make bench
 ./test/benchmark -t set -n 100000 -c 1 -p 6379
 
 # Pipeline 测试
-./test/benchmark_pipeline -t hset -n 100000 -c 1 -P 10 -H <host> -p <port>
+./test/benchmark_pipeline -t set -n 100000 -c 1 -P 10 -H <host> -p <port>
 ```
 
 ## RDMA 配置
@@ -319,9 +318,8 @@ kvstore/
 │   │   ├── io_uringTodesk.c / iouringTodesk.h
 │   │   └── thread_pool.c/.h     # IO 线程池（FEAT-002）
 │   ├── engine/           # 存储引擎与命令层
-│   │   ├── array.c/.h           # 数组
 │   │   ├── rbtree.c/.h          # 红黑树
-│   │   ├── hash.c/.h            # 哈希表
+│   │   ├── hash.c/.h            # 主 KV（SET/GET）
 │   │   ├── skiplist.c/.h        # 跳表
 │   │   ├── list.c/.h            # 列表（双向链表 + 哈希索引）
 │   │   ├── kvstore.c/.h         # 命令分发 / 数据结构 API
@@ -580,7 +578,9 @@ kvstore/
   io_uring 每命令提交（详见 AOF vs RocksDB 的压测记录）。这也是最终放弃
   AOF/io_uring 方案、改用 RocksDB 状态库的原因之一。
 
-## 十、IO 线程池与 array 索引扩容（FEAT-002）
+## 十、IO 线程池与 array 索引扩容（FEAT-002，历史）
+
+> 注：array 结构已移除（SET/GET 改由 hash 承担），本节保留当时的测试记录。
 
 ### 10.1 目标
 

@@ -16,7 +16,7 @@
 enum {
   APPLY_CMD_START = 0, // 指令起始位
 
-  // 数组结构指令
+  // KV（hash 存储）
   APPLY_SET = APPLY_CMD_START,
   APPLY_DEL,
   APPLY_MOD,
@@ -25,11 +25,6 @@ enum {
   APPLY_RSET,
   APPLY_RDEL,
   APPLY_RMOD,
-
-  // 哈希表结构指令
-  APPLY_HSET,
-  APPLY_HDEL,
-  APPLY_HMOD,
 
   // 跳表结构指令
   APPLY_SKSET,
@@ -49,10 +44,9 @@ enum {
 };
 // 【必须配套】指令名称数组（和上面枚举一一对应）
 const char *apply_command[] = {"set",  "del",   "mod",   "rset",
-                              "rdel", "rmod",  "hset",  "hdel",
-                              "hmod", "skset", "skdel", "skmod",
-                              "lpush", "rpush", "lpop",  "rpop",
-                              "flushall"};
+                              "rdel", "rmod",  "skset", "skdel",
+                              "skmod", "lpush", "rpush", "lpop",
+                              "rpop", "flushall"};
 /* 打开文件并初始化结构体；返回 0 成功，-1 失败 */
 int fcInit(const char *filename, file_content_t *fc) {
   // 1. 先判空！！！
@@ -152,15 +146,16 @@ static int apply_command_tokens(char *tokens[], int token_cnt) {
 
   // 仅执行内存操作，无持久化、无响应回发
   switch (cmd) {
-  // 数组：SET/DEL/MOD
+  // KV（hash）：SET/DEL/MOD
   case APPLY_SET:
-    array_set(global_array, tokens[1], tokens[2]);
+    if (hash_set(global_hash, tokens[1], tokens[2]) > 0)
+      hash_mod(global_hash, tokens[1], tokens[2]);
     break;
   case APPLY_DEL:
-    array_del(global_array, tokens[1]);
+    hash_del(global_hash, tokens[1]);
     break;
   case APPLY_MOD:
-    array_mod(global_array, tokens[1], tokens[2]);
+    hash_mod(global_hash, tokens[1], tokens[2]);
     break;
 
   // 红黑树：RSET/RDEL/RMOD
@@ -172,17 +167,6 @@ static int apply_command_tokens(char *tokens[], int token_cnt) {
     break;
   case APPLY_RMOD:
     rbtree_mod(global_rbtree, tokens[1], tokens[2]);
-    break;
-
-  // 哈希表：HSET/HDEL/HMOD
-  case APPLY_HSET:
-    hash_set(global_hash, tokens[1], tokens[2]);
-    break;
-  case APPLY_HDEL:
-    hash_del(global_hash, tokens[1]);
-    break;
-  case APPLY_HMOD:
-    hash_mod(global_hash, tokens[1], tokens[2]);
     break;
 
   // 跳表：SKSET/SKDEL/SKMOD
@@ -218,10 +202,6 @@ static int apply_command_tokens(char *tokens[], int token_cnt) {
 
   /* 全量/增量复制表可能出现 FLUSHALL */
   case APPLY_FLUSHALL: {
-    if (g_config.enable_array) {
-      array_destory(global_array);
-      array_creat(global_array);
-    }
     if (g_config.enable_rbtree) {
       rbtree_destroy(global_rbtree);
       rbtree_create(global_rbtree);
@@ -447,12 +427,11 @@ int snapshot_restore_from_mmap(file_content_t *fc) {
     pos += vlen;
 
     // 插入数据结构
-    if (strcmp(current_type, "array") == 0) {
-      array_set(global_array, key, value);
+    if (strcmp(current_type, "array") == 0 ||
+        strcmp(current_type, "hash") == 0) {
+      hash_set(global_hash, key, value);
     } else if (strcmp(current_type, "rbtree") == 0) {
       rbtree_set(global_rbtree, key, value);
-    } else if (strcmp(current_type, "hash") == 0) {
-      hash_set(global_hash, key, value);
     } else if (strcmp(current_type, "skiplist") == 0) {
       skiplist_set(global_skiplist, key, value);
     }

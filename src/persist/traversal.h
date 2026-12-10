@@ -11,7 +11,6 @@ typedef struct KvInf {
 } KvInf_t;
 
 // 遍历函数声明
-KvInf_t *traverse_array(void);
 KvInf_t *traverse_rbtree(void);
 KvInf_t *traverse_hash(void);
 KvInf_t *traverse_skiplist(void);

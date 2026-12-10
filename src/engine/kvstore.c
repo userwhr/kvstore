@@ -28,7 +28,6 @@ int kvs_split_token(char *msg, char *tokens[]);
 int kvs_split_multi_cmd(char *msg, char *cmds[]);
 
 // 原有全局变量定义...
-kvs_array_t *global_array = NULL;
 kvs_rbtree_t *global_rbtree = NULL;
 kvs_hash_t *global_hash = NULL;
 kvs_skiplist_t *global_skiplist = NULL;
@@ -116,15 +115,6 @@ static int resp_wrong_args(char *response, int resp_cap, const char *name) {
 
 // 原有kvs_init函数...
 void kvs_init(void) {
-  if (g_config.enable_array) {
-    global_array = (kvs_array_t *)malloc(sizeof(kvs_array_t));
-    if (global_array == NULL) {
-      perror("malloc global_array failed");
-      exit(-1);
-    }
-    memset(global_array, 0, sizeof(kvs_array_t));
-    array_creat(global_array);
-  }
   if (g_config.enable_rbtree) {
     global_rbtree = (kvs_rbtree_t *)malloc(sizeof(kvs_rbtree_t));
     if (global_rbtree == NULL) {
@@ -196,7 +186,6 @@ static int lr_emit_cb(const char *value, size_t len, void *ctx) {
 static int cmdIsWrite(int cmd) {
   return (cmd == KVS_CMD_SET || cmd == KVS_CMD_DEL || cmd == KVS_CMD_MOD ||
           cmd == KVS_CMD_RSET || cmd == KVS_CMD_RDEL || cmd == KVS_CMD_RMOD ||
-          cmd == KVS_CMD_HSET || cmd == KVS_CMD_HDEL || cmd == KVS_CMD_HMOD ||
           cmd == KVS_CMD_SKSET || cmd == KVS_CMD_SKDEL || cmd == KVS_CMD_SKMOD ||
           cmd == KVS_CMD_LPUSH || cmd == KVS_CMD_RPUSH ||
           cmd == KVS_CMD_LPOP || cmd == KVS_CMD_RPOP ||
@@ -225,11 +214,6 @@ static const kvs_cmd_meta_t g_cmd_meta[] = {
     /* KVS_CMD_RDEL     */ {2, "write", 1, 1, 1, "generic", "Deletes a key from the red-black tree store."},
     /* KVS_CMD_RMOD     */ {3, "write", 1, 1, 1, "generic", "Modifies a value in the red-black tree store."},
     /* KVS_CMD_REXIST   */ {2, "readonly", 1, 1, 1, "generic", "Checks whether a key exists in the red-black tree store."},
-    /* KVS_CMD_HSET     */ {3, "write", 1, 1, 1, "hash", "Sets a field in a hash."},
-    /* KVS_CMD_HGET     */ {2, "readonly", 1, 1, 1, "hash", "Returns the value of a field in a hash."},
-    /* KVS_CMD_HDEL     */ {2, "write", 1, 1, 1, "hash", "Deletes a field from a hash."},
-    /* KVS_CMD_HMOD     */ {3, "write", 1, 1, 1, "hash", "Modifies the value of a field in a hash."},
-    /* KVS_CMD_HEXIST   */ {2, "readonly", 1, 1, 1, "hash", "Checks whether a field exists in a hash."},
     /* KVS_CMD_SKSET    */ {3, "write", 1, 1, 1, "generic", "Sets a key in the skiplist store."},
     /* KVS_CMD_SKGET    */ {2, "readonly", 1, 1, 1, "generic", "Returns a value from the skiplist store."},
     /* KVS_CMD_SKDEL    */ {2, "write", 1, 1, 1, "generic", "Deletes a key from the skiplist store."},
@@ -329,25 +313,25 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
 
   int ret = 0;
   switch (cmd) {
-  // 数组 SET（兼容 Redis：key 存在时覆盖）
+  // KV SET（兼容 Redis：key 存在时覆盖）
   case KVS_CMD_SET:
     if (count != 3) {
       length = sprintf(response, "-syntax error\r\n");
       break;
     }
-    ret = array_set(global_array, tokens[1], tokens[2]);
+    ret = hash_set(global_hash, tokens[1], tokens[2]);
     if (ret < 0) {
       length = sprintf(response, "-MSG ERR\r\n");
     } else if (ret == 0) {
       result.need_repl = 1;
-      kvs_rocks_set(KVS_RS_ARRAY, tokens[1], tokens[2], strlen(tokens[2]));
+      kvs_rocks_set(KVS_RS_HASH, tokens[1], tokens[2], strlen(tokens[2]));
       length = sprintf(response, "+OK\r\n");
-    } else if (ret > 0) {
+    } else {
       // key 已存在，覆盖旧值
-      int mod_ret = array_mod(global_array, tokens[1], tokens[2]);
+      int mod_ret = hash_mod(global_hash, tokens[1], tokens[2]);
       if (mod_ret == 0) {
         result.need_repl = 1;
-        kvs_rocks_set(KVS_RS_ARRAY, tokens[1], tokens[2], strlen(tokens[2]));
+        kvs_rocks_set(KVS_RS_HASH, tokens[1], tokens[2], strlen(tokens[2]));
         length = sprintf(response, "+OK\r\n");
       } else {
         length = sprintf(response, "-ERR overwrite failed\r\n");
@@ -355,70 +339,70 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
     }
     break;
 
-  // 数组 GET
+  // KV GET
   case KVS_CMD_GET: {
     if (count != 2) {
       length = sprintf(response, "-syntax error\r\n");
       break;
     }
-    char *result_array = array_get(global_array, tokens[1]);
-    if (result_array == NULL) {
+    char *result_kv = hash_get(global_hash, tokens[1]);
+    if (result_kv == NULL) {
       length = sprintf(response, "-KEY NO EXIST\r\n");
     } else {
-      int val_len = strlen(result_array);
+      int val_len = strlen(result_kv);
       if (val_len + 32 > resp_cap) {
         length = snprintf(response, (size_t)resp_cap,
                           "-ERR value too large for response buffer\r\n");
         break;
       }
-      length = sprintf(response, "$%d\r\n%s\r\n", val_len, result_array);
+      length = sprintf(response, "$%d\r\n%s\r\n", val_len, result_kv);
     }
     break;
   }
 
-  // 数组 DEL
+  // KV DEL
   case KVS_CMD_DEL:
     if (count != 2) {
       length = sprintf(response, "-syntax error\r\n");
       break;
     }
-    ret = array_del(global_array, tokens[1]);
-    if (ret == -1) {
-      length = sprintf(response, "-Param error\r\n");
-    } else if (ret == 0) {
+    ret = hash_del(global_hash, tokens[1]);
+    if (ret == 0) {
       result.need_repl = 1;
-      kvs_rocks_del(KVS_RS_ARRAY, tokens[1]);
+      kvs_rocks_del(KVS_RS_HASH, tokens[1]);
       length = sprintf(response, "+OK\r\n");
-    } else if (ret == 1) {
-      length = sprintf(response, "-ERR error\r\n");
+    } else if (ret == -1) {
+      length = sprintf(response, "-KEY NO EXIST\r\n");
+    } else {
+      length = sprintf(response, "-Param error\r\n");
     }
     break;
 
-  // 数组 MOD
+  // KV MOD
   case KVS_CMD_MOD:
     if (count != 3) {
       length = sprintf(response, "-syntax error\r\n");
       break;
     }
-    ret = array_mod(global_array, tokens[1], tokens[2]);
+    ret = hash_mod(global_hash, tokens[1], tokens[2]);
     if (ret < 0) {
       length = sprintf(response, "-Param Error\r\n");
     } else if (ret == 0) {
       result.need_repl = 1;
-      kvs_rocks_set(KVS_RS_ARRAY, tokens[1], tokens[2], strlen(tokens[2]));
+      kvs_rocks_set(KVS_RS_HASH, tokens[1], tokens[2], strlen(tokens[2]));
       length = sprintf(response, "+OK\r\n");
     } else if (ret > 0) {
       length = sprintf(response, "-KEY NO EXIST\r\n");
     }
     break;
 
-  // 数组 EXIST
+  // KV EXIST
   case KVS_CMD_EXIST:
     if (count != 2) {
       length = sprintf(response, "-syntax error\r\n");
       break;
     }
-    ret = array_exist(global_array, tokens[1]);
+    ret = hash_exist(global_hash, tokens[1]);
     if (ret == 0) {
       length = sprintf(response, "+EXIST\r\n");
     } else {
@@ -513,93 +497,6 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       break;
     }
     ret = rbtree_exist(global_rbtree, tokens[1]);
-    if (ret == 0) {
-      length = sprintf(response, "+exist\r\n");
-    } else {
-      length = sprintf(response, "-ERR key not exist\r\n");
-    }
-    break;
-
-  // 哈希 HSET
-  case KVS_CMD_HSET:
-    if (count != 3) {
-      length = sprintf(response, "-syntax error\r\n");
-      break;
-    }
-    ret = hash_set(global_hash, tokens[1], tokens[2]);
-    result.need_repl = 1;
-    if (ret < 0) {
-      length = sprintf(response, "-ERR error\r\n");
-    } else if (ret == 0) {
-      kvs_rocks_set(KVS_RS_HASH, tokens[1], tokens[2], strlen(tokens[2]));
-      length = sprintf(response, "+OK\r\n");
-    } else if (ret > 0) {
-      length = sprintf(response, "+exist\r\n");
-    }
-    break;
-
-  // 哈希 HGET
-  case KVS_CMD_HGET: {
-    if (count != 2) {
-      length = sprintf(response, "-syntax error\r\n");
-      break;
-    }
-    char *result_hash = hash_get(global_hash, tokens[1]);
-    if (result_hash == NULL) {
-      length = sprintf(response, "-ERR no exist\r\n");
-    } else {
-      int val_len = strlen(result_hash);
-      if (val_len + 32 > resp_cap) {
-        length = snprintf(response, (size_t)resp_cap,
-                          "-ERR value too large for response buffer\r\n");
-        break;
-      }
-      length = sprintf(response, "$%d\r\n%s\r\n", val_len, result_hash);
-    }
-    break;
-  }
-
-  // 哈希 HDEL
-  case KVS_CMD_HDEL:
-    if (count != 2) {
-      length = sprintf(response, "-syntax error\r\n");
-      break;
-    }
-    ret = hash_del(global_hash, tokens[1]);
-    if (ret == -1) {
-      length = sprintf(response, "-ERR error\r\n");
-    } else if (ret == 0) {
-      result.need_repl = 1;
-      kvs_rocks_del(KVS_RS_HASH, tokens[1]);
-      length = sprintf(response, "+OK\r\n");
-    }
-    break;
-
-  // 哈希 HMOD
-  case KVS_CMD_HMOD:
-    if (count != 3) {
-      length = sprintf(response, "-syntax error\r\n");
-      break;
-    }
-    ret = hash_mod(global_hash, tokens[1], tokens[2]);
-    if (ret < 0) {
-      length = sprintf(response, "-ERR error\r\n");
-    } else if (ret == 0) {
-      result.need_repl = 1;
-      kvs_rocks_set(KVS_RS_HASH, tokens[1], tokens[2], strlen(tokens[2]));
-      length = sprintf(response, "+OK\r\n");
-    } else if (ret > 0) {
-      length = sprintf(response, "-ERR key not exist\r\n");
-    }
-    break;
-
-  // 哈希 HEXIST
-  case KVS_CMD_HEXIST:
-    if (count != 2) {
-      length = sprintf(response, "-syntax error\r\n");
-      break;
-    }
-    ret = hash_exist(global_hash, tokens[1]);
     if (ret == 0) {
       length = sprintf(response, "+exist\r\n");
     } else {
@@ -1085,10 +982,6 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       length = sprintf(response, "-syntax error\r\n");
       break;
     }
-    if (g_config.enable_array) {
-      array_destory(global_array);
-      array_creat(global_array);
-    }
     if (g_config.enable_rbtree) {
       rbtree_destroy(global_rbtree);
       rbtree_create(global_rbtree);
@@ -1131,18 +1024,16 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       length = sprintf(response, "-syntax error\r\n");
       break;
     }
-    int array_cnt = global_array ? global_array->total : 0;
     int rbtree_cnt = global_rbtree ? global_rbtree->count : 0;
     int hash_cnt = global_hash ? global_hash->count : 0;
     int skiplist_cnt = global_skiplist ? global_skiplist->count : 0;
     int list_cnt = global_list ? (int)list_key_count(global_list) : 0;
-    int total = array_cnt + rbtree_cnt + hash_cnt + skiplist_cnt + list_cnt;
+    int total = rbtree_cnt + hash_cnt + skiplist_cnt + list_cnt;
     char info[256];
     int info_len = snprintf(info, sizeof(info),
-                            "array:%d rbtree:%d hash:%d skiplist:%d list:%d "
-                            "total:%d",
-                            array_cnt, rbtree_cnt, hash_cnt, skiplist_cnt,
-                            list_cnt, total);
+                            "rbtree:%d hash:%d skiplist:%d list:%d total:%d",
+                            rbtree_cnt, hash_cnt, skiplist_cnt, list_cnt,
+                            total);
     length = sprintf(response, "$%d\r\n%s\r\n", info_len, info);
     break;
   }

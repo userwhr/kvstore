@@ -94,8 +94,6 @@ static void parse_line(char *line, KvConfig *cfg) {
     cfg->buffer_length = atoi(value);
   else if (strcmp(key, "ENABLE_RBTREE") == 0)
     cfg->enable_rbtree = parse_bool_value(value);
-  else if (strcmp(key, "ENABLE_ARRAY") == 0)
-    cfg->enable_array = parse_bool_value(value);
   else if (strcmp(key, "ENABLE_HASH") == 0)
     cfg->enable_hash = parse_bool_value(value);
   else if (strcmp(key, "ENABLE_SKIPLIST") == 0)
@@ -135,7 +133,6 @@ int load_config(const char *config_path) {
   strcpy(g_config.rocksdb_path, "./log/rocksdb");
   g_config.rocksdb_sync = 1; /* everysec */
   g_config.enable_rbtree = 1;
-  g_config.enable_array = 1;
   g_config.enable_hash = 1;
   g_config.enable_skiplist = 1;
   g_config.enable_list = 1;
