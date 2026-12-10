@@ -22,7 +22,7 @@ CC    := gcc
 CLANG := clang
 
 SRC_DIR   := src
-INC_DIR   := include
+SUBDIRS   := core engine network persist replication
 BUILD_DIR := build
 BPF_DIR   := $(BUILD_DIR)/ebpf
 UNIT_DIR  := $(BUILD_DIR)/test
@@ -33,8 +33,8 @@ SLAVE_TARGET := slave
 NOJE_TARGET  := noje
 
 # 服务端源文件 = src/*.c 去掉独立程序（forwarder main）和 BPF 程序
-SERVER_SRCS := $(filter-out $(SRC_DIR)/XDP.bpf.c $(SRC_DIR)/ebpf_forwarder_main.c, \
-                            $(wildcard $(SRC_DIR)/*.c))
+SERVER_SRCS := $(filter-out $(SRC_DIR)/replication/XDP.bpf.c $(SRC_DIR)/replication/ebpf_forwarder_main.c, \
+                            $(wildcard $(SRC_DIR)/*/*.c))
 MAIN_SRC    := main.c
 
 # 各配置的对象目录
@@ -54,7 +54,7 @@ NOJE_DEPS := $(NOJE_OBJS:.o=.d)
 
 # 编译选项
 EXTRA_CFLAGS ?=
-INCLUDES     := -I$(INC_DIR)
+INCLUDES     := $(addprefix -I$(SRC_DIR)/,$(SUBDIRS))
 DEPFLAGS     := -MMD -MP
 REL_CFLAGS   := -O2 -DUSE_JEMALLOC $(EXTRA_CFLAGS)
 DBG_CFLAGS   := -O2 -g -DUSE_JEMALLOC $(EXTRA_CFLAGS)
@@ -123,11 +123,11 @@ compile_nojemalloc: $(NOJE_OBJS)
 # ============================================================================
 # eBPF
 # ============================================================================
-$(BPF_OBJ): $(SRC_DIR)/XDP.bpf.c
+$(BPF_OBJ): $(SRC_DIR)/replication/XDP.bpf.c
 	@mkdir -p $(BPF_DIR)
 	$(CLANG) $(BPF_CFLAGS) -c $< -o $@
 
-$(BPF_FWD): $(SRC_DIR)/ebpf_forwarder_main.c $(SRC_DIR)/ebpf_forwarder.c $(SRC_DIR)/config.c
+$(BPF_FWD): $(SRC_DIR)/replication/ebpf_forwarder_main.c $(SRC_DIR)/replication/ebpf_forwarder.c $(SRC_DIR)/core/config.c
 	@mkdir -p $(BPF_DIR)
 	$(CC) -O2 -g -DUSE_JEMALLOC $(INCLUDES) $^ $(EBPF_LIBS) -o $@
 
@@ -150,36 +150,36 @@ $(UNIT_DIR):
 	@mkdir -p $@
 
 list-unit: | $(UNIT_DIR)
-	$(CC) -O2 -g $(SRC_DIR)/list.c test/test_list_unit.c $(INCLUDES) \
+	$(CC) -O2 -g $(SRC_DIR)/engine/list.c test/test_list_unit.c $(INCLUDES) \
 		-o $(UNIT_DIR)/test_list_unit
 	./$(UNIT_DIR)/test_list_unit
 
 list-unit-asan: | $(UNIT_DIR)
 	$(CC) -O1 -g -fsanitize=address -fno-omit-frame-pointer \
-		$(SRC_DIR)/list.c test/test_list_unit.c $(INCLUDES) \
+		$(SRC_DIR)/engine/list.c test/test_list_unit.c $(INCLUDES) \
 		-o $(UNIT_DIR)/test_list_unit_asan
 	ASAN_OPTIONS=detect_leaks=1 ./$(UNIT_DIR)/test_list_unit_asan
 
 repl-unit: | $(UNIT_DIR)
-	$(CC) -O2 -g $(SRC_DIR)/repl_backlog.c test/test_repl_backlog.c $(INCLUDES) \
+	$(CC) -O2 -g $(SRC_DIR)/replication/repl_backlog.c test/test_repl_backlog.c $(INCLUDES) \
 		-o $(UNIT_DIR)/test_repl_backlog $(THREAD_LIBS)
 	./$(UNIT_DIR)/test_repl_backlog
 
 repl-unit-asan: | $(UNIT_DIR)
 	$(CC) -O1 -g -fsanitize=address -fno-omit-frame-pointer \
-		$(SRC_DIR)/repl_backlog.c test/test_repl_backlog.c $(INCLUDES) \
+		$(SRC_DIR)/replication/repl_backlog.c test/test_repl_backlog.c $(INCLUDES) \
 		-o $(UNIT_DIR)/test_repl_backlog_asan $(THREAD_LIBS)
 	ASAN_OPTIONS=detect_leaks=1 ./$(UNIT_DIR)/test_repl_backlog_asan
 
 repl-table-unit: | $(UNIT_DIR)
-	$(CC) -O2 -g $(SRC_DIR)/repl_table.c $(SRC_DIR)/repl_backlog.c \
+	$(CC) -O2 -g $(SRC_DIR)/replication/repl_table.c $(SRC_DIR)/replication/repl_backlog.c \
 		test/test_repl_table.c $(INCLUDES) \
 		-o $(UNIT_DIR)/test_repl_table $(THREAD_LIBS)
 	./$(UNIT_DIR)/test_repl_table
 
 repl-table-unit-asan: | $(UNIT_DIR)
 	$(CC) -O1 -g -fsanitize=address -fno-omit-frame-pointer \
-		$(SRC_DIR)/repl_table.c $(SRC_DIR)/repl_backlog.c \
+		$(SRC_DIR)/replication/repl_table.c $(SRC_DIR)/replication/repl_backlog.c \
 		test/test_repl_table.c $(INCLUDES) \
 		-o $(UNIT_DIR)/test_repl_table_asan $(THREAD_LIBS)
 	ASAN_OPTIONS=detect_leaks=1 ./$(UNIT_DIR)/test_repl_table_asan

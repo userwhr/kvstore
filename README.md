@@ -311,34 +311,39 @@ sudo rdma link add rxe0 type rxe netdev ens33
 
 ```
 kvstore/
-├── include/              # 头文件
-│   ├── kvstore.h        # 核心数据结构
-│   ├── config.h         # 配置管理
-│   ├── reactor.h        # Epoll Reactor
-│   ├── rbtree.h         # 红黑树
-│   ├── hash.h           # 哈希表
-│   ├── skiplist.h       # 跳表
-│   ├── list.h           # 列表（双向链表 + 哈希索引）
-│   ├── array.h          # 数组存储
-│   ├── resp.h           # RESP 协议
-│   ├── kvs_persist.h    # 持久化
-│   ├── rdma_replication.h # RDMA 复制
-│   ├── ebpf_forwarder.h # eBPF 同步
-│   └── ...
-├── src/                  # 源文件
-│   ├── main.c           # 程序入口
-│   ├── kvstore.c        # 核心逻辑
-│   ├── reactor.c        # Epoll Reactor
-│   ├── rbtree.c         # 红黑树实现
-│   ├── hash.c           # 哈希表实现
-│   ├── skiplist.c       # 跳表实现
-│   ├── list.c           # 列表实现（阻塞唤醒由 reactor.c 负责）
-│   ├── resp.c           # RESP 协议解析
-│   ├── kvs_persist.c    # 持久化实现
-│   ├── rdma_replication.c # RDMA 复制实现
-│   ├── ebpf_forwarder.c # eBPF 同步实现
-│   ├── XDP.bpf.c        # XDP BPF 程序
-│   └── ...
+├── main.c                # 程序入口
+├── src/
+│   ├── core/             # 基础设施
+│   │   ├── config.c/.h          # 配置解析
+│   │   ├── kvs_mempool.c / mempool.h
+│   │   ├── io_uringTodesk.c / iouringTodesk.h
+│   │   └── thread_pool.c/.h     # IO 线程池（FEAT-002）
+│   ├── engine/           # 存储引擎与命令层
+│   │   ├── array.c/.h           # 数组
+│   │   ├── rbtree.c/.h          # 红黑树
+│   │   ├── hash.c/.h            # 哈希表
+│   │   ├── skiplist.c/.h        # 跳表
+│   │   ├── list.c/.h            # 列表（双向链表 + 哈希索引）
+│   │   ├── kvstore.c/.h         # 命令分发 / 数据结构 API
+│   │   └── Cmd.c                # 命令表
+│   ├── network/          # 网络层
+│   │   ├── reactor.c            # epoll Reactor / 阻塞唤醒
+│   │   ├── resp.c/.h            # RESP 协议解析
+│   │   └── server.h             # 连接结构
+│   ├── persist/          # 持久化
+│   │   ├── kvs_persist.c/.h     # RDB mmap + 命令流应用
+│   │   ├── traversal.c/.h       # RDB 快照构建
+│   │   └── kvs_rocksdb.c/.h     # RocksDB 状态库
+│   └── replication/      # 复制：RDMA + eBPF
+│       ├── rdma_replication.c/.h
+│       ├── repl_backlog.c/.h
+│       ├── repl_table.c/.h
+│       ├── master_service.c/.h
+│       ├── slave_service.c/.h
+│       ├── slave_manager.c/.h
+│       ├── ebpf_forwarder.c/.h
+│       ├── ebpf_forwarder_main.c
+│       └── XDP.bpf.c
 ├── test/                 # 测试和性能工具
 │   ├── benchmark.c      # 基础性能测试
 │   ├── benchmark_pipeline.c # Pipeline 测试
@@ -533,9 +538,9 @@ kvstore/
 
 | 位置 | 改动 |
 |------|------|
-| `src/io_uringTodesk.c` | `uringAsyncWrite` / `uringAsyncFsync` 只把 SQE 写进共享环，不再提交；新增 `uringFlush()` |
-| `src/reactor.c` | 每轮 `epoll_wait` 事件处理结束后统一 `uringFlush()` + `uringProcessCqes()` |
-| `src/traversal.c` | RDB 落盘后立即 flush |
+| `src/core/io_uringTodesk.c` | `uringAsyncWrite` / `uringAsyncFsync` 只把 SQE 写进共享环，不再提交；新增 `uringFlush()` |
+| `src/network/reactor.c` | 每轮 `epoll_wait` 事件处理结束后统一 `uringFlush()` + `uringProcessCqes()` |
+| `src/persist/traversal.c` | RDB 落盘后立即 flush |
 | `main.c` | 信号处理退出前 flush 未提交的 io_uring 请求（RDB） |
 | 提交标志 | 去掉 `IOSQE_ASYNC`：内联执行严格按 SQ 顺序，提交不再乱序，同时省一次 io-wq 上下文切换 |
 
@@ -603,7 +608,7 @@ C 语言可直接用的开源线程池不少（Pithikos/C-Thread-Pool、Apache A
 `apr_thread_pool`、libuv 的线程池等），但它们都是"通用任务队列"模型：
 每个任务一次入队/出队、全局互斥锁、往往还有每任务 `malloc`。本场景每轮只有
 几十微秒、任务粒度是"一个连接的一批命令"，这类开销会吃掉全部收益，因此
-`src/thread_pool.c` 实现了一个约 150 行的固定 fork-join 池：
+`src/core/thread_pool.c` 实现了一个约 150 行的固定 fork-join 池：
 
 - 启动时建好线程，按 worker 下标静态分片，运行期不再创建线程；
 - 派发只用一次原子自增 + 条件变量广播，完成等待先自旋后睡眠；
@@ -664,4 +669,4 @@ LPUSH/LLEN 在 flush 后的空 list 命名空间上测（`-n 500000`）。
   Redis 8；P1 场景两边基本持平；
 - 剩余差距主要在 GET：当前是"哈希查找 + sprintf"，下一步可以传解析阶段
   已算好的命令下标、用定长编码替代 sprintf；
-- 线程池实现保留在 `src/thread_pool.c`，默认关闭不影响单线程路径。
+- 线程池实现保留在 `src/core/thread_pool.c`，默认关闭不影响单线程路径。
