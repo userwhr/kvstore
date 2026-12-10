@@ -39,9 +39,9 @@ test/run/
 # Claude Code
 .claude/
 
-# 核心转储
-core
-core.*
+# 核心转储（只忽略仓库根目录，避免误伤 src/core/）
+/core
+/core.*
 
 # Dirac 索引
 .dirac-symbol-index

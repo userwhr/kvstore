@@ -2,6 +2,8 @@
 #include "kvstore.h"
 #include "hash.h"
 #include "resp.h"
+#include "rdb_format.h"
+#include "crc32c.h"
 #include <strings.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -316,6 +318,41 @@ int snapshot_restore_from_mmap(file_content_t *fc) {
 
   char *data = (char *)fc->file_data;
   size_t size = fc->file_size;
+
+  /* 只接受带 magic 的文件，不做旧格式兼容 */
+  if (size < RDB_HEADER_SIZE ||
+      memcmp(data, RDB_MAGIC, RDB_MAGIC_LEN) != 0) {
+    fprintf(stderr, "错误：RDB magic 不匹配");
+    fputc(10, stderr);
+    return -1;
+  }
+  if (rdb_get_u32(data + RDB_VERSION_OFFSET) != RDB_VERSION_CURRENT) {
+    fprintf(stderr, "错误：不支持的 RDB 版本 %u",
+            rdb_get_u32(data + RDB_VERSION_OFFSET));
+    fputc(10, stderr);
+    return -1;
+  }
+  if (size < RDB_HEADER_SIZE + RDB_CRC_LEN) {
+    fprintf(stderr, "错误：RDB 文件头不完整");
+    fputc(10, stderr);
+    return -1;
+  }
+  uint64_t payload_len = rdb_get_u64(data + RDB_PAYLOAD_LEN_OFFSET);
+  if (payload_len != (uint64_t)(size - RDB_HEADER_SIZE - RDB_CRC_LEN)) {
+    fprintf(stderr, "错误：RDB payload 长度不匹配");
+    fputc(10, stderr);
+    return -1;
+  }
+  uint32_t expected = rdb_get_u32(data + size - RDB_CRC_LEN);
+  uint32_t actual = crc32c(0, data, size - RDB_CRC_LEN);
+  if (expected != actual) {
+    fprintf(stderr, "错误：RDB CRC 校验失败（期望 %08x，实际 %08x）",
+            expected, actual);
+    fputc(10, stderr);
+    return -1;
+  }
+  data += RDB_HEADER_SIZE;
+  size = (size_t)payload_len;
   size_t pos = 0;
 
   char current_type[32] = {0};
