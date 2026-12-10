@@ -14,7 +14,6 @@
 #include <unistd.h>
 
 file_content_t *kvs_log = NULL;
-file_content_t *Icr_log = NULL;
 
 /* 全局退出标志，用于通知 sync_thread 退出 */
 volatile int g_shutdown_requested = 0;
@@ -44,7 +43,7 @@ static void signal_handler(int sig) {
       fprintf(stderr, "[Main] RDB write timeout!\n");
   }
 
-  /* 退出前提交未发出的 AOF */
+  /* 提交 io_uring 里剩余的请求（RDB 异步写） */
   uringFlush();
 
   /* RocksDB：flush WAL 并关闭，避免最后一批状态只在内存里 */

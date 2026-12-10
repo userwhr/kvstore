@@ -73,9 +73,6 @@ static void parse_line(char *line, KvConfig *cfg) {
   if (strcmp(key, "LOG_PATH") == 0) {
     trim_quotes(value);
     strncpy(cfg->log_path, value, sizeof(cfg->log_path) - 1);
-  } else if (strcmp(key, "LOG_PATH_ICR") == 0) {
-    trim_quotes(value);
-    strncpy(cfg->log_path_icr, value, sizeof(cfg->log_path_icr) - 1);
   } else if (strcmp(key, "ROCKSDB_PATH") == 0) {
     trim_quotes(value);
     strncpy(cfg->rocksdb_path, value, sizeof(cfg->rocksdb_path) - 1);
@@ -91,8 +88,6 @@ static void parse_line(char *line, KvConfig *cfg) {
   // ====================== 整型配置项 ======================
   else if (strcmp(key, "ENABLE_FULL_PERSIST") == 0)
     cfg->enable_full_persist = parse_bool_value(value);
-  else if (strcmp(key, "ENABLE_INCREMENTAL_PERSIST") == 0)
-    cfg->enable_incremental_persist = parse_bool_value(value);
   else if (strcmp(key, "ENABLE_ROCKSDB_PERSIST") == 0)
     cfg->enable_rocksdb = parse_bool_value(value);
   else if (strcmp(key, "BUFFER_LENGTH") == 0)
@@ -123,7 +118,6 @@ static void parse_line(char *line, KvConfig *cfg) {
   else if (strcmp(key, "MAX_SLAVES") == 0)
     cfg->max_slaves = atoi(value);
   if (cfg->enable_slave == 1) {
-    cfg->enable_incremental_persist = 0;
     cfg->enable_full_persist = 0;
     cfg->enable_rocksdb = 0;
   }
@@ -136,8 +130,7 @@ int load_config(const char *config_path) {
 
   // 设置默认值
   strcpy(g_config.log_path, "./log/full_log.txt");
-  strcpy(g_config.log_path_icr, "./log/icr_log.txt");
-  /* RocksDB 状态持久化：默认关闭；打开后按 key 保存最新状态，替代 AOF */
+  /* RocksDB 状态持久化：默认关闭；打开后按 key 保存最新状态（取代 AOF） */
   g_config.enable_rocksdb = 0;
   strcpy(g_config.rocksdb_path, "./log/rocksdb");
   g_config.rocksdb_sync = 1; /* everysec */

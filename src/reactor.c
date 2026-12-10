@@ -32,7 +32,6 @@
 #define RESP_MIN_RESERVE 4096
 
 extern file_content_t *kvs_log;
-extern file_content_t *Icr_log;
 int accept_cb(int fd);
 int recv_cb(int fd);
 int send_cb(int fd);
@@ -254,31 +253,6 @@ static void blocked_expire(void) {
   }
 }
 
-/* 把 BLPOP/BRPOP 的弹出效果改写为 LPOP/RPOP 写入 AOF */
-static void aof_write_rewritten(const char *cmd, const char *key) {
-  if (g_config.enable_incremental_persist != 1) return;
-  if (kvs_rocks_enabled()) return; /* 弹出效果由 RocksDB 状态记录 */
-  if (!Icr_log || Icr_log->file_fd < 0 || !cmd || !key) return;
-
-  size_t clen = strlen(cmd), klen = strlen(key);
-  size_t cap = clen + klen + 64;
-  char *buf = (char *)malloc(cap);
-  if (!buf) return;
-  int n = snprintf(buf, cap, "*2\r\n$%zu\r\n%s\r\n$%zu\r\n%s\r\n", clen, cmd,
-                   klen, key);
-  if (n <= 0 || (size_t)n >= cap) {
-    free(buf);
-    return;
-  }
-  if (uringAsyncWrite(Icr_log->file_fd, buf, (size_t)n, 0, writeCallback, buf) <
-      0) {
-    free(buf);
-  } else {
-    /* WAL：弹出效果也要先提交到 AOF，再继续后续命令 */
-    uringFlush();
-  }
-}
-
 /* 把同样的改写命令追加到复制 backlog */
 static void repl_append_rewritten(const char *cmd, const char *key) {
   if (g_config.enable_slave || !cmd || !key)
@@ -350,8 +324,7 @@ static void service_blocked(void) {
         break;
       }
 
-      /* BLPOP/BRPOP 写入 AOF 时改写为等价的 LPOP/RPOP（Redis 行为） */
-      aof_write_rewritten(c->block_is_left ? "lpop" : "rpop", key);
+      /* 唤醒时的弹出效果同步进复制 backlog（改写为 LPOP/RPOP） */
       repl_append_rewritten(c->block_is_left ? "lpop" : "rpop", key);
       free(val);
 
@@ -490,14 +463,9 @@ static void conn_make_room(conn_t *conn) {
 
 /* ==================== 解析结果执行（主线程串行） ==================== */
 
-/* 执行一条已解析命令：业务处理 + AOF/backlog + 响应入队 */
+/* 执行一条已解析命令：业务处理 + 复制 backlog + 响应入队 */
 static void execute_one_cmd(conn_t *conn, int fd, char *tokens[], int argc,
                             char *msg, int msg_len, int curr_off, int cap) {
-  /* WAL：先写 AOF 并提交，再修改存储引擎；写成功则执行阶段不再重复写 */
-  int aof_prelogged = 0;
-  if (g_config.enable_incremental_persist == 1 && !kvs_rocks_enabled())
-    aof_prelogged = kvs_aof_prelog(tokens, argc, msg, msg_len);
-
   kvs_result_t kvs_ret;
   kvs_ret = kvs_filter_protocol(fd, tokens, msg, argc, conn->wbuffer + curr_off,
                                 cap);
@@ -516,30 +484,13 @@ static void execute_one_cmd(conn_t *conn, int fd, char *tokens[], int argc,
 
   if (kvs_ret.list_pushed) g_ready_pending = 1;
 
-  if (kvs_ret.need_aof && g_config.enable_incremental_persist == 1 &&
-      !kvs_rocks_enabled()) {
-    if (!aof_prelogged) { /* 预写失败时的兜底：仍按旧路径写一次 */
-      char *async_buf = (char *)malloc(msg_len + 1);
-      if (async_buf) {
-        memcpy(async_buf, msg, msg_len);
-        async_buf[msg_len] = '\0';
-        if (uringAsyncWrite(Icr_log->file_fd, async_buf, msg_len, 0,
-                            writeCallback, async_buf) < 0)
-          free(async_buf);
-      }
-    }
-  } else if (kvs_ret.aof_cmd && kvs_ret.aof_key) {
-    /* 阻塞命令的弹出效果：改写为等价的 LPOP/RPOP 写日志 */
-    aof_write_rewritten(kvs_ret.aof_cmd, kvs_ret.aof_key);
-  }
-
-  /* 复制 backlog：与 AOF 同源，只记录已提交的命令 */
+  /* 复制 backlog：只记录已提交的写命令 */
   if (!g_config.enable_slave) {
-    if (kvs_ret.need_aof || kvs_ret.need_repl) {
+    if (kvs_ret.need_repl) {
       if (repl_append(msg, (size_t)msg_len) == 0)
         fprintf(stderr, "[REPL] backlog append failed\r\n");
-    } else if (kvs_ret.aof_cmd && kvs_ret.aof_key) {
-      repl_append_rewritten(kvs_ret.aof_cmd, kvs_ret.aof_key);
+    } else if (kvs_ret.repl_cmd && kvs_ret.repl_key) {
+      repl_append_rewritten(kvs_ret.repl_cmd, kvs_ret.repl_key);
     }
   }
 

@@ -27,13 +27,12 @@
 typedef struct {
   int len;         // 响应长度（原返回值）
   int client_type; // 客户端类型：CLIENT_TYPE_NORMAL 或 CLIENT_TYPE_SLAVE
-  int need_aof;    // 是否需要 AOF 落盘（写命令成功时为 1，写入原始 msg）
-  int need_repl;   // 是否需要写入复制 backlog（need_aof 之外的补充，如 FLUSHALL）
+  int need_repl;   // 写命令成功 / FLUSHALL：需要写入复制 backlog
   // ---- List/阻塞扩展（FEAT-001） ----
   int no_reply;       // 1 = 命令已挂起为阻塞态，本次不产生任何响应
   int list_pushed;    // 1 = 本次执行了 LPUSH/RPUSH，需要唤醒阻塞等待者
-  const char *aof_cmd; // 非 NULL：AOF 改写为 `<aof_cmd> <aof_key>`（如 LPOP/RPOP）
-  const char *aof_key; // 改写时使用的 key（指向 tokens，调用方需在释放前写完 AOF）
+  const char *repl_cmd; // 非 NULL：backlog 改写为 `<repl_cmd> <repl_key>`（如 LPOP/RPOP）
+  const char *repl_key; // 改写时使用的 key（指向 tokens，调用方需在释放前写完）
 } kvs_result_t;
 
 // kvstore.c的函数
@@ -49,8 +48,7 @@ int kvs_split_token(char *msg, char *tokens[]);
 kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
                                  char *response, int resp_cap);
 
-/* WAL 预写：修改存储引擎前先把原始命令追加进 AOF；返回 1 表示已预写 */
-int kvs_aof_prelog(char *tokens[], int argc, const char *msg, int msg_len);
+/* WAL 预写已移除：持久化统一走 RocksDB 状态库（见 kvs_rocksdb.h） */
 
 // Cmd.c 命令哈希表
 void cmdHashTableInit(void);

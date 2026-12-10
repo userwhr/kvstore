@@ -35,6 +35,5 @@ int uringAsyncWrite(int fd, void *buf, size_t len, off_t offset, asyncIoCb_t cb,
 int uringInit(void);
 /* 每轮事件循环末尾调用一次：批量提交 SQ ring 里的请求 */
 int uringFlush(void);
-void writeCallback(int res, void *data);
 void uringProcessCqes(void);
 #endif

@@ -76,9 +76,8 @@ if [ ! -f "$RUN_DIR/kvstore.conf" ]; then
   cat > "$RUN_DIR/kvstore.conf" <<'CONF'
 # 测试用配置（FEAT-001 List 验收）
 ENABLE_FULL_PERSIST no
-ENABLE_INCREMENTAL_PERSIST no
+ENABLE_ROCKSDB_PERSIST no
 LOG_PATH "./log/full.rdb"
-LOG_PATH_ICR "./log/icr.aof"
 BUFFER_LENGTH 10240
 ENABLE_RBTREE yes
 ENABLE_ARRAY yes
@@ -157,7 +156,7 @@ stop_server
 
 # ------------------------------------------------------------- 持久化验收
 echo
-echo "${BOLD}[4/4] 持久化验收（RDB / AOF / FLUSHALL）${NC}"
+echo "${BOLD}[4/4] 持久化验收（RDB / RocksDB / FLUSHALL）${NC}"
 kill_server
 python3 "$ROOT/test/test_list_persist.py" "$BIN" || RC_TOTAL=1
 
