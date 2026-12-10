@@ -325,6 +325,12 @@ int snapshot_restore_from_mmap(file_content_t *fc) {
     fputc(10, stderr);
     return -1;
   }
+  if (rdb_get_u32(data + RDB_VERSION_OFFSET) != RDB_VERSION_CURRENT) {
+    fprintf(stderr, "错误：不支持的 RDB 版本 %u",
+            rdb_get_u32(data + RDB_VERSION_OFFSET));
+    fputc(10, stderr);
+    return -1;
+  }
   data += RDB_HEADER_SIZE;
   size -= RDB_HEADER_SIZE;
   size_t pos = 0;
