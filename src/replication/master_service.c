@@ -52,7 +52,7 @@ int start_master(void) {
   }
 
   printf("[Master] Starting reactor on port %d\n", g_config.port);
-  react_entrence(g_config.port, kvs_filter_protocol);
+  react_entrence(g_config.port);
 
   return 0;
 }

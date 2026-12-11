@@ -917,7 +917,7 @@ void reactor_resume(void) {
   (void)wr3;
 }
 
-int react_entrence(unsigned short port, kvs_handler hd) {
+int react_entrence(unsigned short port) {
 
   tokenPoolInit();
   epfd = epoll_create(1);
@@ -986,7 +986,6 @@ int react_entrence(unsigned short port, kvs_handler hd) {
   fprintf(stderr,
           "[Reactor] io-threads=%d/%d (recv+parse parallel, execute serial)\n",
           g_io_threads, want);
-  (void)hd;
 
   while (1) { // mainloop
 

@@ -36,13 +36,10 @@ typedef struct {
 } kvs_result_t;
 
 // kvstore.c的函数
-typedef kvs_result_t (*kvs_handler)(int fd, char *tokens[], char *msg, int count,
-                                    char *response, int resp_cap);
 void kvs_init(void);
 int kvs_protocol(char *msg, int length, char *response);
 int execute_recovered_cmds(const char *file);
-int react_entrence(unsigned short port, kvs_handler hd);
-int nytco_start(int port, kvs_handler hd);
+int react_entrence(unsigned short port);
 int kvs_split_multi_cmd(char *msg, char *cmds[]);
 int kvs_split_token(char *msg, char *tokens[]);
 kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,

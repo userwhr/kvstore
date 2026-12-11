@@ -141,7 +141,7 @@ int start_slave(void) {
   g_slave_fd = sockfd;
 
   /* ========== 第8步：启动 Reactor 服务 ========== */
-  react_entrence(g_config.port, kvs_filter_protocol);
+  react_entrence(g_config.port);
 
   return 0;
 }
