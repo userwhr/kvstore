@@ -25,7 +25,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#define CONNECTION_SIZE 1024
+#define CONN_INIT_CAP 1024     /* 连接表初始槽数 */
+#define CONN_MAX_CAP (1 << 20) /* 连接表上限，受进程 fd 上限约束 */
 #define MAX_PORTS 1
 
 /* 单条命令响应预留空间：< 4KB 先 flush 再解析，防止写爆 wbuffer */
@@ -41,7 +42,39 @@ int g_listen_fd = -1; /* Reactor 的 listen fd，暴露给外部使用 */
 int g_slave_fd =
     -1; /* Slave 模式下：与 Master 的连接 fd，Master 端不使用 */
 
-struct conn conn_list[CONNECTION_SIZE] = {0};
+/* 连接表：fd -> conn 槽，按需扩容；槽对象地址稳定，扩容不会搬动 */
+static conn_t **conn_list = NULL;
+static int conn_cap = 0;
+static int conn_maxfd = 2;
+
+/* 取已分配的槽；超出容量或从未分配时返回 NULL */
+static conn_t *conn_at(int fd) {
+  if (fd < 0 || fd >= conn_cap) return NULL;
+  return conn_list[fd];
+}
+
+/* 确保 fd 有槽：指针表按需翻倍扩容，槽对象只分配一次、不移动 */
+static conn_t *conn_ensure(int fd) {
+  if (fd < 0 || fd >= CONN_MAX_CAP) return NULL;
+
+  if (fd >= conn_cap) {
+    int cap = conn_cap ? conn_cap : CONN_INIT_CAP;
+    while (cap <= fd) cap <<= 1;
+    if (cap > CONN_MAX_CAP) cap = CONN_MAX_CAP;
+    conn_t **p = realloc(conn_list, (size_t)cap * sizeof(*p));
+    if (!p) return NULL;
+    memset(p + conn_cap, 0, (size_t)(cap - conn_cap) * sizeof(*p));
+    conn_list = p;
+    conn_cap = cap;
+  }
+
+  if (!conn_list[fd]) {
+    conn_list[fd] = calloc(1, sizeof(conn_t));
+    if (!conn_list[fd]) return NULL;
+  }
+  if (fd > conn_maxfd) conn_maxfd = fd;
+  return conn_list[fd];
+}
 
 /* IO 线程池：IO 线程并行 recv+解析，主线程串行执行 */
 #define IO_MAX_THREADS 8
@@ -139,9 +172,8 @@ static void conn_block_detach(conn_t *c) {
 
 /* 更新 epoll 关注事件：常驻 EPOLLIN，有待发数据时加 EPOLLOUT */
 static void conn_update_events(int fd) {
-  if (fd < 0 || fd >= CONNECTION_SIZE) return;
-  conn_t *c = &conn_list[fd];
-  if (c->fd != fd) return;
+  conn_t *c = conn_at(fd);
+  if (!c || c->fd != fd) return;
 
   int ev;
 
@@ -174,11 +206,10 @@ static void conn_unblock(conn_t *c) {
 /* 把连接挂起为阻塞态（BLPOP/BRPOP 调用）；keys 会内部拷贝 */
 int conn_block_on_keys(int fd, char *const keys[], int key_cnt, int is_left,
                        int64_t timeout_ms) {
-  if (fd < 0 || fd >= CONNECTION_SIZE) return -1;
   if (key_cnt <= 0 || key_cnt > MAX_BLOCK_KEYS) return -1;
 
-  conn_t *c = &conn_list[fd];
-  if (c->fd != fd || c->state == CONN_BLOCKED) return -1;
+  conn_t *c = conn_at(fd);
+  if (!c || c->fd != fd || c->state == CONN_BLOCKED) return -1;
 
   for (int i = 0; i < key_cnt; i++) {
     if (!keys[i]) {
@@ -339,9 +370,8 @@ static void service_blocked(void) {
 
 /* 关闭连接：清理阻塞状态、slave 状态、释放 buffer、关闭 fd、从 epoll 移除 */
 static void close_conn(int fd) {
-  if (fd < 0 || fd >= CONNECTION_SIZE) return;
-  conn_t *conn = &conn_list[fd];
-  if (conn->fd != fd) return; /* 已关闭 */
+  conn_t *conn = conn_at(fd);
+  if (!conn || conn->fd != fd) return; /* 已关闭 */
 
   conn_block_detach(conn);
 
@@ -365,18 +395,19 @@ int set_event(int fd, int event, int flag) {
   ev.data.fd = fd;
 
   int ret = epoll_ctl(epfd, flag ? EPOLL_CTL_ADD : EPOLL_CTL_MOD, fd, &ev);
-  if (ret == 0 && fd >= 0 && fd < CONNECTION_SIZE && conn_list[fd].fd == fd)
-    conn_list[fd].epoll_events = ev.events;
+  conn_t *c = conn_at(fd);
+  if (ret == 0 && c && c->fd == fd)
+    c->epoll_events = ev.events;
   return ret;
 }
 
 int event_register(int fd, int event) {
-  if (fd < 0 || fd >= CONNECTION_SIZE)
-    return -1;
+  conn_t *c = conn_ensure(fd);
+  if (!c) return -1;
 
-  conn_list[fd].fd = fd;
-  conn_list[fd].r_action.recv_callback = recv_cb;
-  conn_list[fd].send_callback = send_cb;
+  c->fd = fd;
+  c->r_action.recv_callback = recv_cb;
+  c->send_callback = send_cb;
 
   return set_event(fd, event, 1);
 }
@@ -397,14 +428,6 @@ int accept_cb(int fd) {
       break;
     }
 
-    /* fd 超出连接表容量：直接拒绝，防止 conn_list 越界 */
-    if (clientfd >= CONNECTION_SIZE) {
-      fprintf(stderr, "[Reactor] fd=%d exceeds CONNECTION_SIZE, rejected\n",
-              clientfd);
-      close(clientfd);
-      continue;
-    }
-
     int opt = 1;
     setsockopt(clientfd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
 
@@ -412,9 +435,16 @@ int accept_cb(int fd) {
     int flags = fcntl(clientfd, F_GETFL, 0);
     fcntl(clientfd, F_SETFL, flags | O_NONBLOCK);
 
-    /* 重置连接状态，防止 fd 复用时继承旧连接的脏数据 */
-    memset(&conn_list[clientfd], 0, sizeof(conn_t));
-    conn_list[clientfd].fd = clientfd;
+    /* 按需扩容连接表；fd 复用时先清零，避免继承旧连接状态 */
+    conn_t *c = conn_ensure(clientfd);
+    if (!c) {
+      fprintf(stderr, "[Reactor] fd=%d exceeds connection table limit\n",
+              clientfd);
+      close(clientfd);
+      continue;
+    }
+    memset(c, 0, sizeof(*c));
+    c->fd = clientfd;
 
     event_register(clientfd, EPOLLIN);
   }
@@ -505,8 +535,8 @@ static void execute_one_cmd(conn_t *conn, int fd, char *tokens[], int argc,
 
 /* 执行一个连接本轮解析出的命令（仅主线程）；中途挂起/缓冲不足就丢弃剩余 */
 static void execute_parsed(int fd) {
-  conn_t *conn = &conn_list[fd];
-  if (conn->fd != fd || !conn->pres.valid) return;
+  conn_t *conn = conn_at(fd);
+  if (!conn || conn->fd != fd || !conn->pres.valid) return;
 
   conn->pres.valid = 0;
   if (conn->read_status == 1) return; /* recv 出错：不再产生新响应 */
@@ -587,8 +617,8 @@ static void conn_parse_phase(conn_t *conn, int wid) {
 
 /* IO 线程：只把 socket 里已就绪的数据搬进 rbuffer，不执行任何命令 */
 static void conn_read_phase(int fd, int wid) {
-  conn_t *conn = &conn_list[fd];
-  if (conn->fd != fd) return;
+  conn_t *conn = conn_at(fd);
+  if (!conn || conn->fd != fd) return;
 
   conn->read_status = 0;
 
@@ -639,15 +669,15 @@ static void io_round_read(void *arg, int wid) {
 
   for (int i = wid; i < r->n; i += r->nthreads) {
     int fd = r->fds[i];
-    if (fd < 0 || fd >= CONNECTION_SIZE) continue;
+    if (fd < 0) continue;
     conn_read_phase(fd, wid);
   }
 }
 
 /* 单线程路径：解析并执行完缓冲区里的命令 */
 static int process_buffered(int fd) {
-  conn_t *conn = &conn_list[fd];
-  if (conn->fd != fd) return -1;
+  conn_t *conn = conn_at(fd);
+  if (!conn || conn->fd != fd) return -1;
 
   int guard = 0;
   while (guard++ < 4096) {
@@ -672,8 +702,8 @@ static int process_buffered(int fd) {
 }
 
 int recv_cb(int fd) {
-  conn_t *conn = &conn_list[fd];
-  if (conn->fd != fd) return -1;
+  conn_t *conn = conn_at(fd);
+  if (!conn || conn->fd != fd) return -1;
 
   /* Master 上已交给 forwarder 的 Slave 连接：不读数据，只等 RDHUP 清理 */
   if (!g_config.enable_slave && conn->is_slave)
@@ -726,8 +756,8 @@ int recv_cb(int fd) {
 }
 
 int send_cb(int fd) {
-  conn_t *conn = &conn_list[fd];
-  if (conn->fd != fd) return -1;
+  conn_t *conn = conn_at(fd);
+  if (!conn || conn->fd != fd) return -1;
 
   if (conn->send_queue_cnt > 0) {
     /* ET模式：循环 writev 直到 EAGAIN，一次事件通知内发完所有数据 */
@@ -851,11 +881,11 @@ static void pause_set_acked(int v) {
 
 /* 恢复后补一次全连接 drain：ET 边沿在暂停期间被跳过，需要重新读 */
 static void reactor_resume_drain(void) {
-  for (int fd = 3; fd < CONNECTION_SIZE; fd++) {
+  for (int fd = 3; fd <= conn_maxfd; fd++) {
     if (fd == g_pause_event_fd)
       continue;
-    conn_t *c = &conn_list[fd];
-    if (c->fd != fd)
+    conn_t *c = conn_at(fd);
+    if (!c || c->fd != fd)
       continue;
     /* master 侧的 slave fd 由 sync 线程读，reactor 不碰 */
     if (c->is_slave && !g_config.enable_slave)
@@ -864,10 +894,11 @@ static void reactor_resume_drain(void) {
       continue;
     if (c->r_action.recv_callback)
       c->r_action.recv_callback(fd);
-    if (conn_list[fd].fd != fd)
+    c = conn_at(fd);
+    if (!c || c->fd != fd)
       continue;
-    if (conn_list[fd].send_queue_cnt > 0 && conn_list[fd].send_callback)
-      conn_list[fd].send_callback(fd);
+    if (c->send_queue_cnt > 0 && c->send_callback)
+      c->send_callback(fd);
   }
 }
 
@@ -932,8 +963,11 @@ int react_entrence(unsigned short port) {
 
     int sockfd = init_server(port + i);
 
-    conn_list[sockfd].fd = sockfd;
-    conn_list[sockfd].r_action.recv_callback = accept_cb;
+    conn_t *lc = conn_ensure(sockfd);
+    if (lc) {
+      lc->fd = sockfd;
+      lc->r_action.recv_callback = accept_cb;
+    }
 
     set_event(sockfd, EPOLLIN, 1);
   }
@@ -1025,7 +1059,7 @@ int react_entrence(unsigned short port) {
         continue;
       }
 
-      if (connfd < 0 || connfd >= CONNECTION_SIZE) continue;
+      if (connfd < 0) continue;
 
       if (g_pause_request && !g_paused) {
         g_paused = 1;
@@ -1033,8 +1067,8 @@ int react_entrence(unsigned short port) {
       }
       if (g_paused) continue;
 
-      conn_t *conn = &conn_list[connfd];
-      if (conn->fd != connfd) continue; /* 同一轮内已关闭/复用 */
+      conn_t *conn = conn_at(connfd);
+      if (!conn || conn->fd != connfd) continue; /* 同一轮内已关闭/复用 */
 
       int is_listen = (conn->r_action.recv_callback == accept_cb);
       if (events[i].events & EPOLLIN) {
@@ -1071,8 +1105,8 @@ int react_entrence(unsigned short port) {
     int ndefer = 0;
     for (int i = 0; i < npending; i++) {
       int fd = pending[i];
-      conn_t *conn = &conn_list[fd];
-      if (conn->fd != fd) continue;
+      conn_t *conn = conn_at(fd);
+      if (!conn || conn->fd != fd) continue;
 
       int need_inline = 0;
       if (conn->pres.valid && conn->pres.status == RESP_PARSE_BUDGET)
@@ -1082,29 +1116,30 @@ int react_entrence(unsigned short port) {
 
       execute_parsed(fd);
 
-      if (need_inline && conn_list[fd].fd == fd &&
-          conn_list[fd].read_status != 1)
+      conn = conn_at(fd);
+      if (need_inline && conn && conn->fd == fd && conn->read_status != 1)
         deferred[ndefer++] = fd;
     }
 
     /* 解析预算之外的剩余命令：主线程串行补处理（罕见路径） */
     for (int i = 0; i < ndefer; i++) {
       int fd = deferred[i];
-      if (conn_list[fd].fd == fd)
+      conn_t *c = conn_at(fd);
+      if (c && c->fd == fd)
         process_buffered(fd);
     }
 
     /* ---- 阶段 4：发送本轮产生的响应；need_read 的连接继续读 ---- */
     for (int i = 0; i < npending; i++) {
       int fd = pending[i];
-      conn_t *conn = &conn_list[fd];
-      if (conn->fd != fd || conn->read_status == 1) continue;
+      conn_t *conn = conn_at(fd);
+      if (!conn || conn->fd != fd || conn->read_status == 1) continue;
 
       /* 持续 "发队列 → 继续处理缓冲区 → 再发" 直到没有进展或 EAGAIN，
        * 避免每个 256 条响应就回 epoll 等一次 EPOLLOUT */
       for (int guard = 0; guard < 4096; guard++) {
-        if (conn_list[fd].fd != fd) break;
-        conn = &conn_list[fd];
+        conn = conn_at(fd);
+        if (!conn || conn->fd != fd) break;
         if (conn->send_queue_cnt == 0 && conn->rpos >= conn->rlength &&
             !conn->need_read)
           break;
@@ -1112,8 +1147,8 @@ int react_entrence(unsigned short port) {
         int q_before = conn->send_queue_cnt;
         int pos_before = conn->rpos;
         send_cb(fd);
-        if (conn_list[fd].fd != fd) break;
-        conn = &conn_list[fd];
+        conn = conn_at(fd);
+        if (!conn || conn->fd != fd) break;
         if (conn->send_queue_cnt == q_before && conn->rpos == pos_before)
           break; /* 写不出去（EAGAIN）且没有新进展，等 EPOLLOUT */
       }
@@ -1121,8 +1156,8 @@ int react_entrence(unsigned short port) {
     for (int i = 0; i < nev; i++) {
       int fd = evs[i].fd;
       if (!evs[i].want_send) continue;
-      conn_t *conn = &conn_list[fd];
-      if (conn->fd != fd || conn->read_status == 1) continue;
+      conn_t *conn = conn_at(fd);
+      if (!conn || conn->fd != fd || conn->read_status == 1) continue;
       send_cb(fd);
     }
 
@@ -1130,8 +1165,8 @@ int react_entrence(unsigned short port) {
     for (int i = 0; i < nev; i++) {
       int fd = evs[i].fd;
       if (fd == g_listen_fd) continue;
-      conn_t *conn = &conn_list[fd];
-      if (conn->fd != fd) continue;
+      conn_t *conn = conn_at(fd);
+      if (!conn || conn->fd != fd) continue;
       if (evs[i].want_close || conn->read_status)
         close_conn(fd);
     }
