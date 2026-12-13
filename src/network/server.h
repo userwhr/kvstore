@@ -6,8 +6,6 @@
 #define BUFFER_LENGTH (1024 * 10)
 #define MAX_SEND_QUEUE 256
 #define RBUF_INIT_CAP 4096 * 2
-#define RBUF_MAX_CAP (16 * 1024 * 1024)
-#define WBUF_MAX_CAP (16 * 1024 * 1024)
 
 /* 单条 BLPOP/BRPOP 最多等待的 key 个数（受 tokens[20] 限制） */
 #define MAX_BLOCK_KEYS KVS_LIST_MAX_TOKENS

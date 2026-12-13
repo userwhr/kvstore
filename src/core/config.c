@@ -42,6 +42,29 @@ static int parse_bool_value(const char *value) {
   return atoi(value);
 }
 
+// 工具函数：解析带 k/kb/m/mb/g/gb 后缀的大小，返回字节数
+static int parse_size_value(const char *value) {
+  char *end = NULL;
+  long long n = strtoll(value, &end, 10);
+  if (end == value || n <= 0) return -1;
+
+  while (*end && isspace((unsigned char)*end)) end++;
+  if (*end) {
+    if (strcasecmp(end, "k") == 0 || strcasecmp(end, "kb") == 0)
+      n *= 1024;
+    else if (strcasecmp(end, "m") == 0 || strcasecmp(end, "mb") == 0)
+      n *= 1024 * 1024;
+    else if (strcasecmp(end, "g") == 0 || strcasecmp(end, "gb") == 0)
+      n *= 1024 * 1024 * 1024;
+    else
+      return -1;
+  }
+
+  if (n < 1024) n = 1024;
+  if (n > 1024LL * 1024 * 1024) n = 1024LL * 1024 * 1024;
+  return (int)n;
+}
+
 // 解析单行配置（格式：KEY VALUE，空格分隔，支持行尾 # 注释）
 static void parse_line(char *line, KvConfig *cfg) {
   line = trim_whitespace(line);
@@ -92,6 +115,10 @@ static void parse_line(char *line, KvConfig *cfg) {
     cfg->enable_rocksdb = parse_bool_value(value);
   else if (strcmp(key, "BUFFER_LENGTH") == 0)
     cfg->buffer_length = atoi(value);
+  else if (strcmp(key, "MAX_BULK_LEN") == 0) {
+    int v = parse_size_value(value);
+    if (v > 0) cfg->max_bulk_len = v;
+  }
   else if (strcmp(key, "ENABLE_RBTREE") == 0)
     cfg->enable_rbtree = parse_bool_value(value);
   else if (strcmp(key, "ENABLE_HASH") == 0)
@@ -138,6 +165,7 @@ int load_config(const char *config_path) {
   g_config.enable_list = 1;
   g_config.port = 6379;
   g_config.max_slaves = 16;
+  g_config.max_bulk_len = 16 * 1024 * 1024; /* 默认 16MB */
   /* IO 线程数（含主线程）：默认 1（关闭）。
    * 4 vCPU / 本机压测环境下实测多线程解析反而更慢（barrier 唤醒 > 解析收益），
    * 只有客户端在远端、核数充裕时才建议打开，见 README FEAT-002。 */

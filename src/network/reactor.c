@@ -29,6 +29,13 @@
 #define CONN_MAX_CAP (1 << 20) /* 连接表上限，受进程 fd 上限约束 */
 #define MAX_PORTS 1
 
+/* 运行期上限：MAX_BULK_LEN 配置；未加载配置时回退 16MB */
+static int max_bulk_len(void) {
+  return g_config.max_bulk_len > 0 ? g_config.max_bulk_len : (16 * 1024 * 1024);
+}
+#define RBUF_MAX_CAP (max_bulk_len())
+#define WBUF_MAX_CAP (max_bulk_len())
+
 /* 单条命令响应预留空间：< 4KB 先 flush 再解析，防止写爆 wbuffer */
 #define RESP_MIN_RESERVE 4096
 
