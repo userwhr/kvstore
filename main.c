@@ -7,6 +7,7 @@
 #include "repl_backlog.h"
 #include "slave_manager.h"
 #include "slave_service.h"
+#include "startup.h"
 #include "traversal.h"
 #include <signal.h>
 #include <stdio.h>
@@ -23,14 +24,15 @@ volatile int g_rdb_write_done = 0;
 
 /* 捕获 SIGINT/SIGTERM：落盘、清理后退出 */
 static void signal_handler(int sig) {
-  printf("\n[Main] Caught signal %d, cleaning up...\n", sig);
+  log_warn("Caught signal %d, shutting down (boot %s)...", sig,
+           startup_boot_id());
 
   /* 设置退出标志 */
   g_shutdown_requested = 1;
 
   /* RDB 落盘 */
   if (g_config.enable_full_persist) {
-    printf("[Main] Saving RDB to disk...\n");
+    log_info("Saving RDB snapshot to disk...");
     g_rdb_write_done = 0;
     dump_all_to_disk();
     for (int i = 0; i < 100 && !g_rdb_write_done; i++) {
@@ -38,9 +40,9 @@ static void signal_handler(int sig) {
       usleep(10000);
     }
     if (g_rdb_write_done)
-      printf("[Main] RDB saved.\n");
+      log_info("RDB snapshot saved");
     else
-      fprintf(stderr, "[Main] RDB write timeout!\n");
+      log_error("RDB snapshot write timeout");
   }
 
   /* 提交 io_uring 里剩余的请求（RDB 异步写） */
@@ -58,22 +60,25 @@ static void signal_handler(int sig) {
   /* 卸载 XDP */
   ebpf_unload_xdp();
 
-  printf("[Main] Cleanup complete, exiting.\n");
+  log_info("Cleanup complete, exiting (boot %s)", startup_boot_id());
   _exit(0);
 }
 
 int main(int argc, char *argv[]) {
   /* 日志按行刷新：重定向到文件时也能及时看到 RocksDB 加载/恢复信息 */
   setvbuf(stdout, NULL, _IOLBF, 0);
-  printf("[Main] PID: %d\n", getpid());
+
+  startup_banner();
 
   if (load_config("./kvstore.conf") != 0) {
+    log_error("Failed to load config: ./kvstore.conf");
     exit(EXIT_FAILURE);
   }
+  startup_config_summary("./kvstore.conf");
 
   /* 复制 backlog：master 写成功后按 seq 追加，供全量同步后的增量补发使用 */
   if (repl_backlog_init(REPL_DEFAULT_MAX_ENTRIES, REPL_DEFAULT_MAX_BYTES) != 0) {
-    fprintf(stderr, "[Main] repl backlog init failed\n");
+    log_error("Replication backlog init failed");
   }
 
   /* 注册信号处理函数 */

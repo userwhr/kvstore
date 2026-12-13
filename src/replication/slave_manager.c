@@ -32,6 +32,10 @@ int forwarder_start(void) {
   if (g_forwarder_started)
     return 0;
 
+  const char *forwarder_path = "./build/ebpf/ebpf_forwarder_main";
+  if (access(forwarder_path, X_OK) != 0)
+    return -1;
+
   int sv[2];
   /* SEQPACKET：保留消息边界，避免 ADD/ADD 两条消息被流式 socket 粘在一起 */
   if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) < 0) {
@@ -59,7 +63,6 @@ int forwarder_start(void) {
     snprintf(uds_fd_str, sizeof(uds_fd_str), "%d", sv[1]);
 
     const char *ifname = "ens33";
-    const char *forwarder_path = "./build/ebpf/ebpf_forwarder_main";
 
     execl(forwarder_path, forwarder_path, uds_fd_str, ifname, NULL);
 
