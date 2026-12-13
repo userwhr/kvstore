@@ -17,6 +17,8 @@
 #define RESP_BATCH_MAX_CMDS 1024
 #define RESP_BATCH_MAX_TOKS (RESP_BATCH_MAX_CMDS * RESP_MAX_TOKENS)
 #define RESP_BATCH_ARENA (1024 * 1024)
+#define RESP_BATCH_ARENA_MAX (16 * 1024 * 1024)
+#define RESP_BIG_ARG (32 * 1024) /* ≥32KB 的 bulk 零拷贝，指向接收缓冲 */
 
 /* 命令 entry 标志 */
 #define RESP_CMD_F_OVERFLOW 0x01 /* 参数个数超限：只消费字节，由上层回 -ERR */
@@ -47,6 +49,8 @@ typedef struct {
   int max_toks;
   char *arena;
   int arena_cap;
+  int *tok_lens;   /* 每个 token 的长度（zero-copy 用） */
+  uint8_t *tok_zc; /* 1 = token 指向输入缓冲区，未 NUL 结尾 */
 
   /* 输出 / 累计状态 */
   int ncmds;
@@ -60,6 +64,9 @@ void respBatchInit(resp_batch_t *b, resp_cmd_t *cmds, int max_cmds, char **toks,
                    int max_toks, char *arena, int arena_cap);
 void respBatchReset(resp_batch_t *b);
 int respParseBatch(const char *buf, int len, resp_batch_t *b);
+
+/* 返回补全第一条不完整命令共需的字节数（从 buf 起算），0=无法判断/已完整 */
+int respReadHint(const char *buf, int len);
 
 typedef enum {
   STORE_RBTREE,

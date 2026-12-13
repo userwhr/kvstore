@@ -20,6 +20,7 @@ typedef struct {
   char log_path[256];
   // 数值配置
   int buffer_length;
+  int max_bulk_len; // 单条命令/响应的最大字节数（MAX_BULK_LEN）
 
   // 存储引擎
   int enable_rbtree;

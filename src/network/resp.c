@@ -264,13 +264,23 @@ static int parseMultibulkOne(const char **pp, const char *end, resp_batch_t *b,
       return RESP_PARSE_INCOMPLETE;
 
     if (!overflow) {
-      char *t = arenaPut(b, p, len);
-      if (!t) { /* arena 放不下：回滚本条命令已分配的 token */
-        b->ntok = tok_start;
-        b->arena_used = arena_mark;
-        return RESP_PARSE_BUDGET;
+      if (len >= RESP_BIG_ARG && b->tok_lens && b->tok_zc) {
+        b->tok_lens[b->ntok] = len;
+        b->tok_zc[b->ntok] = 1;
+        b->toks[b->ntok++] = (char *)p; /* 零拷贝：直接指向接收缓冲区 */
+      } else {
+        char *t = arenaPut(b, p, len);
+        if (!t) { /* arena 放不下：回滚本条命令已分配的 token */
+          b->ntok = tok_start;
+          b->arena_used = arena_mark;
+          return RESP_PARSE_BUDGET;
+        }
+        if (b->tok_lens && b->tok_zc) {
+          b->tok_lens[b->ntok] = len;
+          b->tok_zc[b->ntok] = 0;
+        }
+        b->toks[b->ntok++] = t;
       }
-      b->toks[b->ntok++] = t;
       argc++;
     }
 
@@ -329,6 +339,10 @@ static int parseInlineOne(const char **pp, const char *end, resp_batch_t *b,
       b->ntok = tok_start;
       b->arena_used = arena_mark;
       return RESP_PARSE_BUDGET;
+    }
+    if (b->tok_lens && b->tok_zc) {
+      b->tok_lens[b->ntok] = len;
+      b->tok_zc[b->ntok] = 0;
     }
     b->toks[b->ntok++] = dst;
     argc++;
@@ -464,4 +478,55 @@ int parseRespKvOnePass(const char *buf, int bufLen, char **outCmd,
   if (cmdIdx == -1)
     return -(int)(p - buf); /* 返回负的已消耗字节数 */
   return p - buf;
+}
+
+/* 只扫头部，不碰数据：让 recv 精确读到当前大 bulk 参数的末尾 */
+int respReadHint(const char *buf, int len) {
+  if (!buf || len <= 0) return 0;
+  const char *p = buf;
+  const char *end = buf + len;
+
+  while (p < end) {
+    if (*p != '*') return 0; /* inline/未知协议：交给正常读取 */
+    const char *q = p + 1;
+    long long argc = 0;
+    int digits = 0;
+    while (q < end && *q >= '0' && *q <= '9') {
+      argc = argc * 10 + (*q - '0');
+      if (argc > 1000000) return 0;
+      q++;
+      digits++;
+    }
+    if (!digits) return 0;
+    if (q + 2 > end) return (int)(q - buf) + 2;
+    if (q[0] != '\r' || q[1] != '\n') return 0;
+    q += 2;
+
+    for (long long i = 0; i < argc; i++) {
+      if (q >= end) return (int)(q - buf) + 2;
+      if (*q != '$') return 0;
+      q++;
+      long long blen = 0;
+      digits = 0;
+      while (q < end && *q >= '0' && *q <= '9') {
+        blen = blen * 10 + (*q - '0');
+        if (blen > 0x3fffffffLL) return 0;
+        q++;
+        digits++;
+      }
+      if (!digits) return 0;
+      if (q + 2 > end) return (int)(q - buf) + 2;
+      if (q[0] != '\r' || q[1] != '\n') return 0;
+      q += 2;
+
+      long long total = (long long)(q - buf) + blen + 2;
+      if (q + blen + 2 > end) return (int)total;
+      q += blen + 2;
+    }
+    /* 第一条已经完整：正常读，rpos 会随解析推进；
+     * 不在这里扫描整条 pipeline，避免每次 recv 都做无谓的重复扫描 */
+    (void)q;
+    return 0;
+  }
+  return 0;
 }

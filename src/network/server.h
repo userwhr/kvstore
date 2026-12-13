@@ -6,7 +6,6 @@
 #define BUFFER_LENGTH (1024 * 10)
 #define MAX_SEND_QUEUE 256
 #define RBUF_INIT_CAP 4096 * 2
-#define RBUF_MAX_CAP (256 * 1024)
 
 /* 单条 BLPOP/BRPOP 最多等待的 key 个数（受 tokens[20] 限制） */
 #define MAX_BLOCK_KEYS KVS_LIST_MAX_TOKENS
@@ -31,7 +30,8 @@ typedef struct conn {
   int rlength;   // 有效数据末尾位置
 
   // 发送队列（零拷贝设计，完全保留）
-  char wbuffer[BUFFER_LENGTH];
+  char *wbuffer;  // 动态响应缓冲区
+  int wbuf_cap;   // 当前容量
   uint32_t send_len_queue[MAX_SEND_QUEUE];
   uint32_t send_off_queue[MAX_SEND_QUEUE];
   int send_queue_head;
@@ -45,12 +45,15 @@ typedef struct conn {
   char *block_keys[MAX_BLOCK_KEYS]; // 拷贝的 key（strdup/free）
   int64_t block_deadline_ms;       // 绝对超时时刻（monotonic ms），0=永久
   int need_read;                   // 1=socket 可能还有未读数据，flush 后需继续读
+  uint8_t too_large;               // 1=单条命令超过接收缓冲上限
   struct conn *block_next;         // 全局等待链表（FIFO：头插尾取）
   struct conn *block_prev;         // 双向便于 O(1) 摘除（断开/超时）
   // 批量解析结果：IO 线程解析、主线程执行；cmds/toks 指向本线程固定上下文
   struct {
     resp_cmd_t *cmds; // 本连接的命令描述数组
     char **toks;      // token 指针数组的起点
+    int *tok_lens;    // token 长度（zero-copy 用）
+    uint8_t *tok_zc;  // 1 = token 指向接收缓冲区，未 NUL 结尾
     int ncmds;        // 命令条数
     int base;         // 解析起点（conn->rpos）
     int len;          // 本次解析的可用字节数
