@@ -523,7 +523,10 @@ int respReadHint(const char *buf, int len) {
       if (q + blen + 2 > end) return (int)total;
       q += blen + 2;
     }
-    p = q; /* 这条完整，继续看下一条 */
+    /* 第一条已经完整：正常读，rpos 会随解析推进；
+     * 不在这里扫描整条 pipeline，避免每次 recv 都做无谓的重复扫描 */
+    (void)q;
+    return 0;
   }
   return 0;
 }
