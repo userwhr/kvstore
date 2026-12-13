@@ -6,6 +6,7 @@
 #include "config.h"
 #include "slave_manager.h"
 #include "repl_backlog.h"
+#include "startup.h"
 #include "thread_pool.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -1185,9 +1186,10 @@ int react_entrence(unsigned short port) {
     if (g_io_threads < 1)
       g_io_threads = 1;
   }
-  fprintf(stderr,
-          "[Reactor] io-threads=%d/%d (recv+parse parallel, execute serial)\n",
-          g_io_threads, want);
+  log_info("Reactor      : %s (%d IO thread(s))",
+           g_io_threads > 1 ? "parallel recv+parse, serial execute" : "serial",
+           g_io_threads);
+  startup_ready(port);
 
   while (1) { // mainloop
 
