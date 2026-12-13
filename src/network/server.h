@@ -47,12 +47,15 @@ typedef struct conn {
   char *block_keys[MAX_BLOCK_KEYS]; // 拷贝的 key（strdup/free）
   int64_t block_deadline_ms;       // 绝对超时时刻（monotonic ms），0=永久
   int need_read;                   // 1=socket 可能还有未读数据，flush 后需继续读
+  uint8_t too_large;               // 1=单条命令超过接收缓冲上限
   struct conn *block_next;         // 全局等待链表（FIFO：头插尾取）
   struct conn *block_prev;         // 双向便于 O(1) 摘除（断开/超时）
   // 批量解析结果：IO 线程解析、主线程执行；cmds/toks 指向本线程固定上下文
   struct {
     resp_cmd_t *cmds; // 本连接的命令描述数组
     char **toks;      // token 指针数组的起点
+    int *tok_lens;    // token 长度（zero-copy 用）
+    uint8_t *tok_zc;  // 1 = token 指向接收缓冲区，未 NUL 结尾
     int ncmds;        // 命令条数
     int base;         // 解析起点（conn->rpos）
     int len;          // 本次解析的可用字节数

@@ -83,6 +83,8 @@ typedef struct {
   resp_batch_t batch;
   resp_cmd_t cmds[RESP_BATCH_MAX_CMDS];
   char *toks[RESP_BATCH_MAX_TOKS];
+  int tok_lens[RESP_BATCH_MAX_TOKS];
+  uint8_t tok_zc[RESP_BATCH_MAX_TOKS];
 } io_ctx_t;
 
 typedef struct {
@@ -133,17 +135,28 @@ static int conn_queue_push(conn_t *c, int off, int len) {
   return 0;
 }
 
-/* 按需扩容响应缓冲区（翻倍，封顶 WBUF_MAX_CAP） */
+/* Redis SDS 风格：小于 1MB 翻倍，大块每次只多加 1MB */
+#define RESP_MAX_PREALLOC (1024 * 1024)
+
+static int grow_cap(int cur, int need) {
+  if (need <= cur) return cur;
+  if (need < RESP_MAX_PREALLOC) {
+    int cap = cur > 0 ? cur : 1024;
+    while (cap < need)
+      cap *= 2;
+    return cap;
+  }
+  return need + RESP_MAX_PREALLOC;
+}
+
+/* 按需扩容响应缓冲区 */
 static int conn_ensure_wbuf(conn_t *c, int need) {
   if (need <= c->wbuf_cap) return 0;
   if (need > WBUF_MAX_CAP) return -1;
 
-  int cap = c->wbuf_cap > 0 ? c->wbuf_cap : BUFFER_LENGTH;
-  while (cap < need) {
-    if (cap >= WBUF_MAX_CAP) return -1;
-    cap *= 2;
-    if (cap > WBUF_MAX_CAP) cap = WBUF_MAX_CAP;
-  }
+  int cap = grow_cap(c->wbuf_cap, need);
+  if (cap > WBUF_MAX_CAP) cap = WBUF_MAX_CAP;
+  if (cap < need) return -1;
 
   char *p = realloc(c->wbuffer, (size_t)cap);
   if (!p) return -1;
@@ -491,6 +504,21 @@ static int ensure_rbuffer(conn_t *conn) {
 }
 
 /* compact + 扩容：保证后续 recv 至少有可写空间 */
+static int conn_reserve_rbuf(conn_t *conn, int need) {
+  if (need <= conn->rbuf_cap) return 0;
+  if (need > RBUF_MAX_CAP) return -1;
+
+  int cap = grow_cap(conn->rbuf_cap, need);
+  if (cap > RBUF_MAX_CAP) cap = RBUF_MAX_CAP;
+  if (cap < need) return -1;
+
+  char *p = realloc(conn->rbuffer, (size_t)cap);
+  if (!p) return -1;
+  conn->rbuffer = p;
+  conn->rbuf_cap = cap;
+  return 0;
+}
+
 static void conn_make_room(conn_t *conn) {
   /* compact：读指针过半时把未消费数据移到开头 */
   if (conn->rpos > 0 && conn->rpos > conn->rbuf_cap / 2) {
@@ -501,26 +529,26 @@ static void conn_make_room(conn_t *conn) {
     conn->rpos = 0;
   }
 
-  /* 扩容：剩余空间不足时翻倍 */
-  int avail = conn->rbuf_cap - conn->rlength;
-  if (avail < 1024) {
-    int new_cap = conn->rbuf_cap * 2;
-    if (new_cap > RBUF_MAX_CAP) new_cap = RBUF_MAX_CAP;
-    if (new_cap > conn->rbuf_cap) {
-      char *new_buf = realloc(conn->rbuffer, new_cap);
-      if (new_buf != NULL) {
-        conn->rbuffer = new_buf;
-        conn->rbuf_cap = new_cap;
-      }
-    }
-  }
+  int need = conn->rlength + 1024;
+  if (need > conn->rbuf_cap)
+    conn_reserve_rbuf(conn, need);
 }
 
 /* ==================== 解析结果执行（主线程串行） ==================== */
 
 /* 执行一条已解析命令：业务处理 + 复制 backlog + 响应入队 */
+static void tokens_restore(char *tokens[], int *lens, uint8_t *zc, int argc) {
+  for (int t = 0; t < argc; t++)
+    if (zc[t] && tokens[t]) tokens[t][lens[t]] = '\r';
+}
+
 static void execute_one_cmd(conn_t *conn, int fd, char *tokens[], int argc,
-                            char *msg, int msg_len, int curr_off, int cap) {
+                            char *msg, int msg_len, int curr_off, int cap,
+                            int *lens, uint8_t *zc) {
+  /* 大 token 直接指向接收缓冲区：执行前临时补 NUL，执行后恢复 \r */
+  for (int t = 0; t < argc; t++)
+    if (zc[t] && tokens[t]) tokens[t][lens[t]] = '\0';
+
   kvs_result_t kvs_ret;
   for (int attempt = 0; attempt < 8; attempt++) {
     kvs_ret = kvs_filter_protocol(fd, tokens, msg, argc,
@@ -561,14 +589,20 @@ static void execute_one_cmd(conn_t *conn, int fd, char *tokens[], int argc,
   if (kvs_ret.list_pushed) g_ready_pending = 1;
 
   /* 复制 backlog：只记录已提交的写命令 */
+  int restored = 0;
   if (!g_config.enable_slave) {
     if (kvs_ret.need_repl) {
+      /* 复制的是原始命令字节：先把 NUL 恢复成 \r */
+      tokens_restore(tokens, lens, zc, argc);
+      restored = 1;
       if (repl_append(msg, (size_t)msg_len) == 0)
         fprintf(stderr, "[REPL] backlog append failed\r\n");
     } else if (kvs_ret.repl_cmd && kvs_ret.repl_key) {
+      /* repl_key 指向 token，需要在 NUL 状态下取长度 */
       repl_append_rewritten(kvs_ret.repl_cmd, kvs_ret.repl_key);
     }
   }
+  if (!restored) tokens_restore(tokens, lens, zc, argc);
 
   if (kvs_ret.client_type == CLIENT_TYPE_SLAVE)
     conn->is_slave = 1;
@@ -589,6 +623,8 @@ static void execute_parsed(int fd) {
 
   resp_cmd_t *cmds = conn->pres.cmds;
   char **toks = conn->pres.toks;
+  int *tok_lens = conn->pres.tok_lens;
+  uint8_t *tok_zc = conn->pres.tok_zc;
   int base = conn->pres.base;
 
   for (int i = 0; i < conn->pres.ncmds; i++) {
@@ -611,11 +647,17 @@ static void execute_parsed(int fd) {
     }
 
     char *tokens[RESP_MAX_TOKENS] = {0};
-    for (int t = 0; t < pc->argc; t++)
-      tokens[t] = toks[pc->tok_idx + t];
+    int lens[RESP_MAX_TOKENS] = {0};
+    uint8_t zc[RESP_MAX_TOKENS] = {0};
+    for (int t = 0; t < pc->argc; t++) {
+      int idx = pc->tok_idx + t;
+      tokens[t] = toks[idx];
+      if (tok_lens) lens[t] = tok_lens[idx];
+      if (tok_zc) zc[t] = tok_zc[idx];
+    }
 
     execute_one_cmd(conn, fd, tokens, pc->argc, conn->rbuffer + absoff,
-                    pc->consumed, curr_off, cap);
+                    pc->consumed, curr_off, cap, lens, zc);
     conn->rpos = absoff + pc->consumed;
 
     if (conn->state == CONN_BLOCKED) return;
@@ -626,26 +668,6 @@ static void execute_parsed(int fd) {
     conn_reply_static(conn, "-ERR protocol error\r\n");
     conn->rpos = base + conn->pres.len;
   }
-}
-
-/* 批次为空时按剩余数据预扩 arena，避免大 value 的 token 拷贝放不下 */
-static int conn_grow_arena(io_ctx_t *x, int need) {
-  resp_batch_t *b = &x->batch;
-  if (need <= b->arena_cap) return 0;
-  if (need > RESP_BATCH_ARENA_MAX) return -1;
-
-  int cap = b->arena_cap;
-  while (cap < need) {
-    if (cap >= RESP_BATCH_ARENA_MAX) return -1;
-    cap *= 2;
-    if (cap > RESP_BATCH_ARENA_MAX) cap = RESP_BATCH_ARENA_MAX;
-  }
-
-  char *p = realloc(b->arena, (size_t)cap);
-  if (!p) return -1;
-  b->arena = p;
-  b->arena_cap = cap;
-  return 0;
 }
 
 /* 解析连接缓冲区里的完整命令，结果追加进本线程的 g_io_ctx[wid] */
@@ -661,13 +683,6 @@ static void conn_parse_phase(conn_t *conn, int wid) {
   io_ctx_t *x = &g_io_ctx[wid];
   resp_batch_t *b = &x->batch;
 
-  /* 批次为空且剩余数据超过 arena：先扩容，大命令的 token 才放得下 */
-  if (b->ncmds == 0 && b->ntok == 0 && b->arena_used == 0 &&
-      avail > b->arena_cap && conn_grow_arena(x, avail) != 0) {
-    conn->pres.defer = 1;
-    return;
-  }
-
   /* 本轮预算连一条命令都放不下：留给主线程串行补处理 */
   if (b->ncmds >= b->max_cmds ||
       b->max_toks - b->ntok < RESP_MAX_TOKENS ||
@@ -682,6 +697,8 @@ static void conn_parse_phase(conn_t *conn, int wid) {
   conn->pres.cmds = &b->cmds[cmd_start];
   /* tok_idx 是相对 b->toks 的绝对下标，这里保留整个 token 数组的基址 */
   conn->pres.toks = b->toks;
+  conn->pres.tok_lens = b->tok_lens;
+  conn->pres.tok_zc = b->tok_zc;
   conn->pres.ncmds = n;
   conn->pres.base = conn->rpos;
   conn->pres.len = avail;
@@ -691,6 +708,7 @@ static void conn_parse_phase(conn_t *conn, int wid) {
 
 /* 接收缓冲到上限仍是一条不完整命令：说明这条命令本身超限 */
 static int conn_cmd_too_large(conn_t *c) {
+  if (c->too_large) return 1;
   return c->rpos == 0 && c->rlength >= c->rbuf_cap &&
          c->rbuf_cap >= RBUF_MAX_CAP && c->pres.valid && c->pres.ncmds == 0 &&
          c->pres.status == RESP_PARSE_INCOMPLETE;
@@ -723,12 +741,35 @@ static void conn_read_phase(int fd, int wid) {
   for (;;) {
     conn_make_room(conn);
     int space = conn->rbuf_cap - conn->rlength;
+
+    /* 大 bulk：只读到当前参数末尾，避免多读/整块翻倍 */
+    int avail = conn->rlength - conn->rpos;
+    int hint = respReadHint(conn->rbuffer + conn->rpos, avail);
+    int want = 0;
+    if (hint > avail) {
+      want = hint - avail;
+      if (want > space) {
+        if (conn->rlength + want > RBUF_MAX_CAP) {
+          conn->too_large = 1;
+          break;
+        }
+        if (conn_reserve_rbuf(conn, conn->rlength + want) != 0) {
+          conn->need_read = 1;
+          break;
+        }
+        space = conn->rbuf_cap - conn->rlength;
+      }
+    }
+
     if (space <= 0) { /* 用户态缓冲区已满：socket 里可能还有数据 */
       conn->need_read = 1;
       break;
     }
 
-    ssize_t ret = recv(fd, conn->rbuffer + conn->rlength, (size_t)space, 0);
+    int toread = space;
+    if (want > 0 && want < toread) toread = want;
+
+    ssize_t ret = recv(fd, conn->rbuffer + conn->rlength, (size_t)toread, 0);
     if (ret < 0) {
       if (errno == EAGAIN || errno == EWOULDBLOCK) {
         conn->need_read = 0; /* socket 已读空 */
@@ -810,12 +851,34 @@ int recv_cb(int fd) {
   while (1) {
     conn_make_room(conn);
     int space = conn->rbuf_cap - conn->rlength;
+
+    int avail = conn->rlength - conn->rpos;
+    int hint = respReadHint(conn->rbuffer + conn->rpos, avail);
+    int want = 0;
+    if (hint > avail) {
+      want = hint - avail;
+      if (want > space) {
+        if (conn->rlength + want > RBUF_MAX_CAP) {
+          conn->too_large = 1;
+          break;
+        }
+        if (conn_reserve_rbuf(conn, conn->rlength + want) != 0) {
+          conn->need_read = 1;
+          break;
+        }
+        space = conn->rbuf_cap - conn->rlength;
+      }
+    }
+
     if (space <= 0) { /* 用户态缓冲区已满：socket 里可能还有数据 */
       conn->need_read = 1;
       break;
     }
 
-    ret = recv(fd, conn->rbuffer + conn->rlength, space, 0);
+    int toread = space;
+    if (want > 0 && want < toread) toread = want;
+
+    ret = recv(fd, conn->rbuffer + conn->rlength, toread, 0);
     if (ret < 0) {
       if (errno == EAGAIN || errno == EWOULDBLOCK) {
         conn->need_read = 0; /* socket 已读空 */
@@ -1104,6 +1167,8 @@ int react_entrence(unsigned short port) {
     respBatchInit(&g_io_ctx[t].batch, g_io_ctx[t].cmds, RESP_BATCH_MAX_CMDS,
                   g_io_ctx[t].toks, RESP_BATCH_MAX_TOKS, arena,
                   RESP_BATCH_ARENA);
+    g_io_ctx[t].batch.tok_lens = g_io_ctx[t].tok_lens;
+    g_io_ctx[t].batch.tok_zc = g_io_ctx[t].tok_zc;
   }
 
   g_io_threads = 1;
