@@ -83,7 +83,6 @@ typedef struct {
   resp_batch_t batch;
   resp_cmd_t cmds[RESP_BATCH_MAX_CMDS];
   char *toks[RESP_BATCH_MAX_TOKS];
-  char arena[RESP_BATCH_ARENA];
 } io_ctx_t;
 
 typedef struct {
@@ -126,11 +125,30 @@ static int conn_tail_off(conn_t *c) {
 
 static int conn_queue_push(conn_t *c, int off, int len) {
   if (c->send_queue_cnt >= MAX_SEND_QUEUE) return -1;
-  if (off < 0 || len < 0 || off + len > BUFFER_LENGTH) return -1;
+  if (off < 0 || len < 0 || off + len > c->wbuf_cap) return -1;
   c->send_off_queue[c->send_queue_tail] = (uint32_t)off;
   c->send_len_queue[c->send_queue_tail] = (uint32_t)len;
   c->send_queue_tail = (c->send_queue_tail + 1) % MAX_SEND_QUEUE;
   c->send_queue_cnt++;
+  return 0;
+}
+
+/* 按需扩容响应缓冲区（翻倍，封顶 WBUF_MAX_CAP） */
+static int conn_ensure_wbuf(conn_t *c, int need) {
+  if (need <= c->wbuf_cap) return 0;
+  if (need > WBUF_MAX_CAP) return -1;
+
+  int cap = c->wbuf_cap > 0 ? c->wbuf_cap : BUFFER_LENGTH;
+  while (cap < need) {
+    if (cap >= WBUF_MAX_CAP) return -1;
+    cap *= 2;
+    if (cap > WBUF_MAX_CAP) cap = WBUF_MAX_CAP;
+  }
+
+  char *p = realloc(c->wbuffer, (size_t)cap);
+  if (!p) return -1;
+  c->wbuffer = p;
+  c->wbuf_cap = cap;
   return 0;
 }
 
@@ -140,7 +158,7 @@ static void close_conn(int fd);
 static int conn_reply_static(conn_t *c, const char *s) {
   int off = conn_tail_off(c);
   int len = (int)strlen(s);
-  if (off + len > BUFFER_LENGTH) return -1;
+  if (conn_ensure_wbuf(c, off + len) != 0) return -1;
   if (conn_queue_push(c, off, len) != 0) return -1;
   memcpy(c->wbuffer + off, s, len);
   return 0;
@@ -272,7 +290,8 @@ static void blocked_expire(void) {
       int fd = c->fd;
       int base = conn_tail_off(c);
       int len = (int)sizeof(nil_reply) - 1;
-      if (base + len <= BUFFER_LENGTH && conn_queue_push(c, base, len) == 0) {
+      if (conn_ensure_wbuf(c, base + len) == 0 &&
+          conn_queue_push(c, base, len) == 0) {
         memcpy(c->wbuffer + base, nil_reply, len);
         conn_unblock(c);
       } else {
@@ -324,13 +343,16 @@ static void service_blocked(void) {
       int klen = (int)strlen(key);
       int base = conn_tail_off(c);
       int need = 32 + klen + (int)vlen;
-      if (base + need > BUFFER_LENGTH || c->send_queue_cnt >= MAX_SEND_QUEUE) {
+      if (need > WBUF_MAX_CAP - base ||
+          c->send_queue_cnt >= MAX_SEND_QUEUE ||
+          conn_ensure_wbuf(c, base + need) != 0) {
         /* 元素过大 / 队列满：放回元素并返回错误，避免缓冲区越界 */
         list_push(global_list, key, val, vlen, c->block_is_left, NULL);
         free(val);
         static const char err[] = "-ERR element too large for response buffer\r\n";
         int elen = (int)sizeof(err) - 1;
-        if (base + elen <= BUFFER_LENGTH && conn_queue_push(c, base, elen) == 0) {
+        if (conn_ensure_wbuf(c, base + elen) == 0 &&
+            conn_queue_push(c, base, elen) == 0) {
           memcpy(c->wbuffer + base, err, elen);
           conn_unblock(c);
         } else {
@@ -340,7 +362,7 @@ static void service_blocked(void) {
         break;
       }
 
-      int n = snprintf(c->wbuffer + base, BUFFER_LENGTH - base,
+      int n = snprintf(c->wbuffer + base, c->wbuf_cap - base,
                        "*2\r\n$%d\r\n%s\r\n$%zu\r\n", klen, key, vlen);
       memcpy(c->wbuffer + base + n, val, vlen);
       n += (int)vlen;
@@ -381,6 +403,9 @@ static void close_conn(int fd) {
   }
   free(conn->rbuffer);
   conn->rbuffer = NULL;
+  free(conn->wbuffer);
+  conn->wbuffer = NULL;
+  conn->wbuf_cap = 0;
   close(fd);
   epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
   conn->fd = -1;
@@ -497,8 +522,29 @@ static void conn_make_room(conn_t *conn) {
 static void execute_one_cmd(conn_t *conn, int fd, char *tokens[], int argc,
                             char *msg, int msg_len, int curr_off, int cap) {
   kvs_result_t kvs_ret;
-  kvs_ret = kvs_filter_protocol(fd, tokens, msg, argc, conn->wbuffer + curr_off,
-                                cap);
+  for (int attempt = 0; attempt < 8; attempt++) {
+    kvs_ret = kvs_filter_protocol(fd, tokens, msg, argc,
+                                  conn->wbuffer + curr_off, cap);
+    if (kvs_ret.len >= 0) break;
+
+    /* 负值 = 响应需要更多空间；扩容后重试（仅只读大响应会走到） */
+    int need = -kvs_ret.len;
+    if (need <= 0 || curr_off + need > WBUF_MAX_CAP ||
+        conn_ensure_wbuf(conn, curr_off + need) != 0) {
+      const char *emsg = "-ERR value too large\r\n";
+      int elen = (int)strlen(emsg);
+      if (conn_ensure_wbuf(conn, curr_off + elen) == 0) {
+        memcpy(conn->wbuffer + curr_off, emsg, (size_t)elen);
+        kvs_ret.len = elen;
+        kvs_ret.no_reply = 0;
+      } else {
+        kvs_ret.len = 0;
+        kvs_ret.no_reply = 1;
+      }
+      break;
+    }
+    cap = conn->wbuf_cap - curr_off;
+  }
   int curr_len = kvs_ret.len;
 
   /* 状态持久化失败：内存已改但磁盘没落，不能回成功 */
@@ -549,7 +595,8 @@ static void execute_parsed(int fd) {
     if (conn->state == CONN_BLOCKED || g_pause_request) return;
 
     int curr_off = conn_tail_off(conn);
-    int cap = BUFFER_LENGTH - curr_off;
+    if (conn_ensure_wbuf(conn, curr_off + RESP_MIN_RESERVE) != 0) return;
+    int cap = conn->wbuf_cap - curr_off;
     if (cap < RESP_MIN_RESERVE || conn->send_queue_cnt >= MAX_SEND_QUEUE)
       return;
 
@@ -581,6 +628,26 @@ static void execute_parsed(int fd) {
   }
 }
 
+/* 批次为空时按剩余数据预扩 arena，避免大 value 的 token 拷贝放不下 */
+static int conn_grow_arena(io_ctx_t *x, int need) {
+  resp_batch_t *b = &x->batch;
+  if (need <= b->arena_cap) return 0;
+  if (need > RESP_BATCH_ARENA_MAX) return -1;
+
+  int cap = b->arena_cap;
+  while (cap < need) {
+    if (cap >= RESP_BATCH_ARENA_MAX) return -1;
+    cap *= 2;
+    if (cap > RESP_BATCH_ARENA_MAX) cap = RESP_BATCH_ARENA_MAX;
+  }
+
+  char *p = realloc(b->arena, (size_t)cap);
+  if (!p) return -1;
+  b->arena = p;
+  b->arena_cap = cap;
+  return 0;
+}
+
 /* 解析连接缓冲区里的完整命令，结果追加进本线程的 g_io_ctx[wid] */
 static void conn_parse_phase(conn_t *conn, int wid) {
   conn->pres.valid = 0;
@@ -593,6 +660,13 @@ static void conn_parse_phase(conn_t *conn, int wid) {
 
   io_ctx_t *x = &g_io_ctx[wid];
   resp_batch_t *b = &x->batch;
+
+  /* 批次为空且剩余数据超过 arena：先扩容，大命令的 token 才放得下 */
+  if (b->ncmds == 0 && b->ntok == 0 && b->arena_used == 0 &&
+      avail > b->arena_cap && conn_grow_arena(x, avail) != 0) {
+    conn->pres.defer = 1;
+    return;
+  }
 
   /* 本轮预算连一条命令都放不下：留给主线程串行补处理 */
   if (b->ncmds >= b->max_cmds ||
@@ -613,6 +687,22 @@ static void conn_parse_phase(conn_t *conn, int wid) {
   conn->pres.len = avail;
   conn->pres.status = b->status;
   conn->pres.valid = 1;
+}
+
+/* 接收缓冲到上限仍是一条不完整命令：说明这条命令本身超限 */
+static int conn_cmd_too_large(conn_t *c) {
+  return c->rpos == 0 && c->rlength >= c->rbuf_cap &&
+         c->rbuf_cap >= RBUF_MAX_CAP && c->pres.valid && c->pres.ncmds == 0 &&
+         c->pres.status == RESP_PARSE_INCOMPLETE;
+}
+
+/* 超限关闭前丢弃已到达的输入，避免 close 触发 RST 冲掉错误响应 */
+static void conn_drain_input(int fd) {
+  char buf[8192];
+  for (int i = 0; i < 8192; i++) {
+    ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+    if (n <= 0) break;
+  }
 }
 
 /* IO 线程：只把 socket 里已就绪的数据搬进 rbuffer，不执行任何命令 */
@@ -684,7 +774,8 @@ static int process_buffered(int fd) {
     if (conn->state == CONN_BLOCKED || g_pause_request) break;
     if (conn->rpos >= conn->rlength) break;
     if (conn->send_queue_cnt >= MAX_SEND_QUEUE) break;
-    if (BUFFER_LENGTH - conn_tail_off(conn) < RESP_MIN_RESERVE) break;
+    if (conn_ensure_wbuf(conn, conn_tail_off(conn) + RESP_MIN_RESERVE) != 0)
+      break;
 
     int before = conn->rpos;
     respBatchReset(&g_io_ctx[0].batch);
@@ -1005,8 +1096,13 @@ int react_entrence(unsigned short port) {
     _exit(1);
   }
   for (int t = 0; t < want; t++) {
+    char *arena = (char *)malloc(RESP_BATCH_ARENA);
+    if (!arena) {
+      fprintf(stderr, "[Reactor] arena alloc failed\n");
+      _exit(1);
+    }
     respBatchInit(&g_io_ctx[t].batch, g_io_ctx[t].cmds, RESP_BATCH_MAX_CMDS,
-                  g_io_ctx[t].toks, RESP_BATCH_MAX_TOKS, g_io_ctx[t].arena,
+                  g_io_ctx[t].toks, RESP_BATCH_MAX_TOKS, arena,
                   RESP_BATCH_ARENA);
   }
 
@@ -1107,6 +1203,15 @@ int react_entrence(unsigned short port) {
       int fd = pending[i];
       conn_t *conn = conn_at(fd);
       if (!conn || conn->fd != fd) continue;
+
+      if (conn_cmd_too_large(conn)) {
+        conn_reply_static(conn, "-ERR command too large\r\n");
+        send_cb(fd);
+        conn = conn_at(fd);
+        if (conn && conn->fd == fd) conn_drain_input(fd);
+        close_conn(fd);
+        continue;
+      }
 
       int need_inline = 0;
       if (conn->pres.valid && conn->pres.status == RESP_PARSE_BUDGET)

@@ -17,6 +17,7 @@
 #define RESP_BATCH_MAX_CMDS 1024
 #define RESP_BATCH_MAX_TOKS (RESP_BATCH_MAX_CMDS * RESP_MAX_TOKENS)
 #define RESP_BATCH_ARENA (1024 * 1024)
+#define RESP_BATCH_ARENA_MAX (16 * 1024 * 1024)
 
 /* 命令 entry 标志 */
 #define RESP_CMD_F_OVERFLOW 0x01 /* 参数个数超限：只消费字节，由上层回 -ERR */

@@ -351,8 +351,7 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
     } else {
       int val_len = strlen(result_kv);
       if (val_len + 32 > resp_cap) {
-        length = snprintf(response, (size_t)resp_cap,
-                          "-ERR value too large for response buffer\r\n");
+        length = -(val_len + 32); /* 需要更大的响应缓冲，由调用方扩容后重试 */
         break;
       }
       length = sprintf(response, "$%d\r\n%s\r\n", val_len, result_kv);
@@ -1064,6 +1063,12 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
   default:
     length = sprintf(response, "-ERR unknown command\r\n");
     break;
+  }
+
+  // 负值 = 响应缓冲不足，需要调用方扩容后重试
+  if (length < 0) {
+    result.len = length;
+    return result;
   }
 
   // 兜底：除 no_reply 外不允许空响应，否则客户端会一直等
