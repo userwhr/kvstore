@@ -12,6 +12,8 @@
 - **内存优化**：链接 jemalloc 覆盖 glibc malloc（不依赖其头文件），FLUSHALL 时按 arena purge 归还内存
 - **Pipeline 支持**：批量命令执行，大幅提升吞吐量
 - **配置驱动**：灵活的配置文件控制所有参数
+- **大 key / 大 value**：默认单条命令/响应上限 16MB，可通过 `MAX_BULK_LEN` 调整；大 bulk 精确读取 + 零拷贝解析
+- **可观测性**：启动横幅、每次进程唯一的 Boot ID、带时间戳的结构化启动/退出日志（INFO/WARN/ERROR）
 ## 架构
 
 ```
@@ -123,9 +125,50 @@ make
 - `kv_client` - 测试客户端
 - `test/benchmark` - 性能测试工具
 
+## 启动与日志
+
+启动时会打印产品横幅、版本、本次进程唯一的 Boot ID 和配置摘要：
+
+```text
+================================================================================
+  █   █ █   █  ███  █████  ███  ████  █████
+  █  █  █   █ █       █   █   █ █   █ █
+  ███   █   █  ██     █   █   █ ████  ███
+  █  █   █ █     █    █   █   █ █  █  █
+  █   █   █   ███     █    ███  █   █ █████
+================================================================================
+  KVSTORE 1.1.0  ·  In-memory key-value store
+  Boot ID: 83e4afa5c695965a
+
+2026-12-14 00:28:14.001 [INFO] Boot ID      : 83e4afa5c695965a
+2026-12-14 00:28:14.001 [INFO] Version      : 1.1.0
+2026-12-14 00:28:14.001 [INFO] Listen       : 0.0.0.0:6379
+2026-12-14 00:28:14.001 [INFO] Mode         : standalone
+2026-12-14 00:28:14.001 [INFO] IO threads   : 1
+2026-12-14 00:28:14.001 [INFO] Max bulk     : 16777216 bytes (16.0 MB)
+2026-12-14 00:28:14.001 [INFO] Ready to accept connections on port 6379
+```
+
+- 日志格式统一为 `YYYY-MM-DD HH:MM:SS.mmm [INFO|WARN|ERROR]`；
+- `Boot ID` 是每次进程启动时生成的 16 位十六进制随机标识，用于区分重启/多实例的日志；
+- 启动、运行和退出日志都带 Boot ID，方便把同一次运行的事件串起来。
+
 ## 配置
 
 运行前编辑 `kvstore.conf`：
+
+### 大 key / 大 value 与缓冲区上限
+
+单条命令/响应的默认上限是 **16MB**，可在 `kvstore.conf` 调整：
+
+```conf
+# 支持 k/kb/m/mb/g/gb，范围 1KB ~ 1GB
+MAX_BULK_LEN 16mb
+```
+
+- rbuffer / wbuffer 按需扩容：小于 1MB 翻倍，达到 1MB 后每次增加 1MB（Redis SDS 风格）；
+- ≥32KB 的 key/value 采用精确读取 + 零拷贝解析，不再整体翻倍或额外拷入 arena；
+- 超过上限：请求返回 `-ERR command too large` 并关闭连接，响应返回 `-ERR value too large`。
 ### 使用 redis-cli 连接
 
 ```bash
@@ -342,6 +385,8 @@ kvstore/
 │       ├── ebpf_forwarder.c/.h
 │       ├── ebpf_forwarder_main.c
 │       └── XDP.bpf.c
+├── docs/                 # 设计文档
+│   └── feat-io-threadpool-and-rocksdb.md # IO 线程池 / RocksDB 持久化
 ├── test/                 # 测试和性能工具
 │   ├── benchmark.c      # 基础性能测试
 │   ├── benchmark_pipeline.c # Pipeline 测试
@@ -357,6 +402,9 @@ kvstore/
 ├── makefile              # 构建系统
 └── README.md             # 项目说明
 ```
+
+设计记录：[IO 线程池与 RocksDB 持久化](docs/feat-io-threadpool-and-rocksdb.md)。
+
 # KVSTORE 性能测试报告
 ## 二、echo benchmark 测试
 
