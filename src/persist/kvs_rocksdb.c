@@ -40,14 +40,18 @@ static void mark_failed(const char *what, char *err) {
   if (err) rocksdb_free(err);
 }
 
-static int build_key(char *out, size_t cap, uint8_t type, const char *key) {
-  size_t klen = strlen(key);
+static int build_key_len(char *out, size_t cap, uint8_t type,
+                         const void *key, size_t klen) {
   if (klen > 0xffffu || cap < 3 + klen) return -1;
   out[0] = (char)type;
   out[1] = (char)((klen >> 8) & 0xff);
   out[2] = (char)(klen & 0xff);
   memcpy(out + 3, key, klen);
   return (int)(3 + klen);
+}
+
+static int build_key(char *out, size_t cap, uint8_t type, const char *key) {
+  return build_key_len(out, cap, type, key, strlen(key));
 }
 
 static void pos_encode(int64_t pos, char out[8]) {
@@ -168,9 +172,10 @@ void kvs_rocks_close(void) {
 
 int kvs_rocks_enabled(void) { return g_enabled; }
 
-int kvs_rocks_set(int type, const char *key, const char *val, size_t vlen) {
+int kvs_rocks_set_len(int type, const void *key, size_t keylen,
+                      const void *val, size_t vlen) {
   if (!g_enabled) return 0;
-  int klen = build_key(g_kbuf, sizeof g_kbuf, (uint8_t)type, key);
+  int klen = build_key_len(g_kbuf, sizeof g_kbuf, (uint8_t)type, key, keylen);
   if (klen < 0) {
     fprintf(stderr, "[ROCKSDB] key too long (max 65535)\n");
     g_failed = 1;
@@ -186,9 +191,9 @@ int kvs_rocks_set(int type, const char *key, const char *val, size_t vlen) {
   return 0;
 }
 
-int kvs_rocks_del(int type, const char *key) {
+int kvs_rocks_del_len(int type, const void *key, size_t keylen) {
   if (!g_enabled) return 0;
-  int klen = build_key(g_kbuf, sizeof g_kbuf, (uint8_t)type, key);
+  int klen = build_key_len(g_kbuf, sizeof g_kbuf, (uint8_t)type, key, keylen);
   if (klen < 0) {
     g_failed = 1;
     return -1;
@@ -201,6 +206,16 @@ int kvs_rocks_del(int type, const char *key) {
   }
   kvs_rocks_tick();
   return 0;
+}
+
+int kvs_rocks_set(int type, const char *key, const char *val, size_t vlen) {
+  if (!key) return -1;
+  return kvs_rocks_set_len(type, key, strlen(key), val, vlen);
+}
+
+int kvs_rocks_del(int type, const char *key) {
+  if (!key) return -1;
+  return kvs_rocks_del_len(type, key, strlen(key));
 }
 
 int kvs_rocks_list_push(const char *key, char *const elems[], int n, int left) {
@@ -379,19 +394,19 @@ int kvs_rocks_load_all(void) {
     case 1: /* 旧版 array 数据，并入 hash */
     case KVS_RS_HASH:
       if (g_config.enable_hash && global_hash) {
-        hash_set(global_hash, name, val);
+        hash_set_len(global_hash, name, nlen, val, vlen);
         n_hash++;
       }
       break;
     case KVS_RS_RBTREE:
       if (g_config.enable_rbtree && global_rbtree) {
-        rbtree_set(global_rbtree, name, val);
+        rbtree_set_len(global_rbtree, name, nlen, val, vlen);
         n_rbtree++;
       }
       break;
     case KVS_RS_SKIPLIST:
       if (g_config.enable_skiplist && global_skiplist) {
-        skiplist_set(global_skiplist, name, val);
+        skiplist_set_len(global_skiplist, name, nlen, val, vlen);
         n_skip++;
       }
       break;

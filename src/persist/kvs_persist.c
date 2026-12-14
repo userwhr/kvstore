@@ -466,12 +466,12 @@ int snapshot_restore_from_mmap(file_content_t *fc) {
     // 插入数据结构
     if (strcmp(current_type, "array") == 0 ||
         strcmp(current_type, "hash") == 0) {
-      hash_set(global_hash, key, value);
+      hash_set_len(global_hash, key, klen, value, vlen);
     } else if (strcmp(current_type, "rbtree") == 0) {
-      rbtree_set(global_rbtree, key, value);
+      rbtree_set_len(global_rbtree, key, klen, value, vlen);
     } else if (strcmp(current_type, "skiplist") == 0) {
-      skiplist_set(global_skiplist, key, value);
+      skiplist_set_len(global_skiplist, key, klen, value, vlen);
     }
   }
   return 0;
-}
+}

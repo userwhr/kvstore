@@ -68,6 +68,18 @@ void rbtree_destroy(kvs_rbtree_t *inst);
 KvsRbtreeErrCode rbtree_set(kvs_rbtree_t *inst, const char *key,
                                 const char *value);
 
+/* 长度感知版本：key/value 可为二进制；get 返回 malloc 拷贝，调用方 free */
+KvsRbtreeErrCode rbtree_set_len(kvs_rbtree_t *inst, const void *key,
+                                size_t klen, const void *value, size_t vlen);
+char *rbtree_get_len(kvs_rbtree_t *inst, const void *key, size_t klen,
+                     size_t *vlen);
+KvsRbtreeErrCode rbtree_del_len(kvs_rbtree_t *inst, const void *key,
+                                size_t klen);
+KvsRbtreeErrCode rbtree_mod_len(kvs_rbtree_t *inst, const void *key,
+                                size_t klen, const void *new_value,
+                                size_t vlen);
+int rbtree_exist_len(kvs_rbtree_t *inst, const void *key, size_t klen);
+
 /* 获取键对应的值（拷贝，调用方 free）；失败返回 NULL */
 char *rbtree_get(kvs_rbtree_t *inst, const char *key);
 

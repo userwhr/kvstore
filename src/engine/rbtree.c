@@ -1,4 +1,5 @@
 #include "rbtree.h"
+#include "sds.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,7 +21,6 @@ static void rbtree_traverse_node(kvs_rbtree_t *tree, KvsRbtreeNode *node,
                                  KvsRbtreeTraverseFunc callback,
                                  void *user_data);
 static int rbtree_str_key_cmp(const void *key1, const void *key2);
-static char *safe_strdup(const char *str);
 
 /************************ 内存管理实现（可替换为自定义内存池）
  * ************************/
@@ -29,19 +29,7 @@ static char *safe_strdup(const char *str);
 // 字符串比较函数（默认）
 static int rbtree_str_key_cmp(const void *key1, const void *key2) {
   assert(key1 && key2);
-  return strcmp((const char *)key1, (const char *)key2);
-}
-
-// 安全字符串拷贝（封装malloc+strcpy，失败返回NULL）
-static char *safe_strdup(const char *str) {
-  if (!str)
-    return NULL;
-  size_t len = strlen(str) + 1;
-  char *new_str = (char *)malloc(len);
-  if (new_str) {
-    strcpy(new_str, str);
-  }
-  return new_str;
+  return sds_cmp((const kvs_sds)key1, (const kvs_sds)key2);
 }
 
 /************************ 红黑树核心操作（私有） ************************/
@@ -336,16 +324,16 @@ static KvsRbtreeNode *rbtree_delete_node(kvs_rbtree_t *tree, KvsRbtreeNode *z) {
   if (del_node != z) {
     // 先拷贝成功再释放原节点的键值：分配失败时保留原键值，
     // 至少不会在树里留下 key/value 为 NULL 的节点（后续 strcmp 会崩）
-    char *key_copy = safe_strdup((const char *)del_node->key);
-    char *value_copy = safe_strdup((const char *)del_node->value);
+    kvs_sds key_copy = sds_dup((const kvs_sds)del_node->key);
+    kvs_sds value_copy = sds_dup((const kvs_sds)del_node->value);
     if (key_copy && value_copy) {
-      free(z->key);
-      free(z->value);
+      sds_free((kvs_sds)z->key);
+      sds_free((kvs_sds)z->value);
       z->key = key_copy;
       z->value = value_copy;
     } else {
-      free(key_copy);
-      free(value_copy);
+      sds_free(key_copy);
+      sds_free(value_copy);
       fprintf(stderr, "copy key/value failed when delete successor\n");
     }
   }
@@ -394,163 +382,197 @@ static void rbtree_traverse_node(kvs_rbtree_t *tree, KvsRbtreeNode *node,
 /************************ 红黑树对外接口（公有） ************************/
 // 创建红黑树
 KvsRbtreeErrCode rbtree_create(kvs_rbtree_t *inst) {
-  if (!inst) {
+  if (!inst)
     return KVS_RBTREE_ERR_INVALID_PARAM;
-  }
 
-  // 初始化哨兵节点（nil）
   inst->nil = (KvsRbtreeNode *)malloc(sizeof(KvsRbtreeNode));
-  if (!inst->nil) {
+  if (!inst->nil)
     return KVS_RBTREE_ERR_MEM_ALLOC;
-  }
   inst->nil->color = KVS_RBTREE_COLOR_BLACK;
   inst->nil->left = inst->nil;
   inst->nil->right = inst->nil;
   inst->nil->parent = inst->nil;
 
-  // 初始化根节点和比较函数
   inst->root = inst->nil;
-  inst->key_cmp = rbtree_str_key_cmp; // 默认字符键比较
+  inst->key_cmp = rbtree_str_key_cmp;
   inst->count = 0;
-
   return KVS_RBTREE_SUCCESS;
 }
 
-// 销毁红黑树
 void rbtree_destroy(kvs_rbtree_t *inst) {
-  if (!inst) {
+  if (!inst)
     return;
-  }
 
-  // 循环删除所有节点（中序遍历删除最小节点）
   while (inst->root != inst->nil) {
     KvsRbtreeNode *min_node = rbtree_min_node(inst, inst->root);
     KvsRbtreeNode *del_node = rbtree_delete_node(inst, min_node);
     if (del_node != inst->nil) {
-      free(del_node->key);
-      free(del_node->value);
+      sds_free((kvs_sds)del_node->key);
+      sds_free((kvs_sds)del_node->value);
       free(del_node);
     }
   }
 
-  // 释放哨兵节点
   free(inst->nil);
   inst->root = NULL;
   inst->nil = NULL;
   inst->key_cmp = NULL;
 }
 
-// 设置键值对
-KvsRbtreeErrCode rbtree_set(kvs_rbtree_t *inst, const char *key,
-                                const char *value) {
-  // 参数校验
-  if (!inst || !key || strlen(key) == 0 || !value) {
+/* 长度感知：key/value 都按字节拷贝，支持内嵌 \0 */
+KvsRbtreeErrCode rbtree_set_len(kvs_rbtree_t *inst, const void *key,
+                                size_t klen, const void *value, size_t vlen) {
+  if (!inst || !key || klen == 0 || !value)
     return KVS_RBTREE_ERR_INVALID_PARAM;
-  }
 
-  // 先删除已存在的节点（避免重复）
-  KvsRbtreeErrCode ret = rbtree_del(inst, key);
-  if (ret != KVS_RBTREE_SUCCESS && ret != KVS_RBTREE_ERR_KEY_NOT_EXIST) {
-    return ret; // 除了"不存在"外的错误直接返回
-  }
-
-  // 创建新节点
-  KvsRbtreeNode *new_node = (KvsRbtreeNode *)malloc(sizeof(KvsRbtreeNode));
-  if (!new_node) {
+  kvs_sds k = sds_new(key, klen);
+  kvs_sds v = sds_new(value, vlen);
+  if (!k || !v) {
+    sds_free(k);
+    sds_free(v);
     return KVS_RBTREE_ERR_MEM_ALLOC;
   }
 
-  // 分配并拷贝键值
-  new_node->key = safe_strdup(key);
-  new_node->value = safe_strdup(value);
-  if (!new_node->key || !new_node->value) {
-    free(new_node->key);
-    free(new_node->value);
-    free(new_node);
-    return KVS_RBTREE_ERR_MEM_ALLOC;
+  KvsRbtreeNode *node = rbtree_search_node(inst, k);
+  if (node != inst->nil) {
+    sds_free((kvs_sds)node->value);
+    node->value = v;
+    sds_free(k);
+    return KVS_RBTREE_SUCCESS;
   }
 
-  // 插入节点
-  rbtree_insert_node(inst, new_node);
+  node = (KvsRbtreeNode *)malloc(sizeof(KvsRbtreeNode));
+  if (!node) {
+    sds_free(k);
+    sds_free(v);
+    return KVS_RBTREE_ERR_MEM_ALLOC;
+  }
+  node->key = k;
+  node->value = v;
+  rbtree_insert_node(inst, node);
   inst->count++;
   return KVS_RBTREE_SUCCESS;
 }
 
-// 获取值
-char *rbtree_get(kvs_rbtree_t *inst, const char *key) {
-  if (!inst || !key || strlen(key) == 0) {
+char *rbtree_get_len(kvs_rbtree_t *inst, const void *key, size_t klen,
+                     size_t *vlen) {
+  if (vlen)
+    *vlen = 0;
+  if (!inst || !key || klen == 0)
     return NULL;
-  }
 
-  KvsRbtreeNode *node = rbtree_search_node(inst, key);
-  if (node == inst->nil || node == NULL) {
+  kvs_sds k = sds_new(key, klen);
+  if (!k)
     return NULL;
-  }
+  KvsRbtreeNode *node = rbtree_search_node(inst, k);
+  sds_free(k);
+  if (node == inst->nil || node == NULL)
+    return NULL;
 
-  // 返回值的拷贝，外部需自行释放
-  return safe_strdup((const char *)node->value);
+  size_t len = sds_len((kvs_sds)node->value);
+  char *out = (char *)malloc(len + 1);
+  if (!out)
+    return NULL;
+  if (len)
+    memcpy(out, node->value, len);
+  out[len] = '\0';
+  if (vlen)
+    *vlen = len;
+  return out;
 }
 
-// 删除键值对
-KvsRbtreeErrCode rbtree_del(kvs_rbtree_t *inst, const char *key) {
-  if (!inst || !key || strlen(key) == 0) {
+KvsRbtreeErrCode rbtree_del_len(kvs_rbtree_t *inst, const void *key,
+                                size_t klen) {
+  if (!inst || !key || klen == 0)
     return KVS_RBTREE_ERR_INVALID_PARAM;
-  }
 
-  KvsRbtreeNode *node = rbtree_search_node(inst, key);
-  if (node == inst->nil || node == NULL) {
+  kvs_sds k = sds_new(key, klen);
+  if (!k)
+    return KVS_RBTREE_ERR_MEM_ALLOC;
+  KvsRbtreeNode *node = rbtree_search_node(inst, k);
+  sds_free(k);
+  if (node == inst->nil || node == NULL)
     return KVS_RBTREE_ERR_KEY_NOT_EXIST;
-  }
 
-  // 删除节点并释放内存
   KvsRbtreeNode *del_node = rbtree_delete_node(inst, node);
   if (del_node != inst->nil) {
-    free(del_node->key);
-    free(del_node->value);
+    sds_free((kvs_sds)del_node->key);
+    sds_free((kvs_sds)del_node->value);
     free(del_node);
     inst->count--;
   }
   return KVS_RBTREE_SUCCESS;
 }
 
-// 修改值
-KvsRbtreeErrCode rbtree_mod(kvs_rbtree_t *inst, const char *key,
-                                const char *new_value) {
-  if (!inst || !key || strlen(key) == 0 || !new_value) {
+KvsRbtreeErrCode rbtree_mod_len(kvs_rbtree_t *inst, const void *key,
+                                size_t klen, const void *new_value,
+                                size_t vlen) {
+  if (!inst || !key || klen == 0 || !new_value)
     return KVS_RBTREE_ERR_INVALID_PARAM;
-  }
 
-  KvsRbtreeNode *node = rbtree_search_node(inst, key);
-  if (node == inst->nil || node == NULL) {
-    return KVS_RBTREE_ERR_KEY_NOT_EXIST;
-  }
-
-  // 先拷贝成功再释放旧值，避免分配失败时 node->value 变成悬垂指针
-  char *value_copy = safe_strdup(new_value);
-  if (!value_copy) {
+  kvs_sds k = sds_new(key, klen);
+  if (!k)
     return KVS_RBTREE_ERR_MEM_ALLOC;
-  }
-  free(node->value);
-  node->value = value_copy;
+  KvsRbtreeNode *node = rbtree_search_node(inst, k);
+  sds_free(k);
+  if (node == inst->nil || node == NULL)
+    return KVS_RBTREE_ERR_KEY_NOT_EXIST;
 
+  kvs_sds v = sds_new(new_value, vlen);
+  if (!v)
+    return KVS_RBTREE_ERR_MEM_ALLOC;
+  sds_free((kvs_sds)node->value);
+  node->value = v;
   return KVS_RBTREE_SUCCESS;
 }
 
-// 检查键是否存在
-int rbtree_exist(kvs_rbtree_t *inst, const char *key) {
-  if (!inst || !key || strlen(key) == 0) {
-    return -1; // 参数错误
-  }
-
-  KvsRbtreeNode *node = rbtree_search_node(inst, key);
+int rbtree_exist_len(kvs_rbtree_t *inst, const void *key, size_t klen) {
+  if (!inst || !key || klen == 0)
+    return -1;
+  kvs_sds k = sds_new(key, klen);
+  if (!k)
+    return -1;
+  KvsRbtreeNode *node = rbtree_search_node(inst, k);
+  sds_free(k);
   return (node == inst->nil || node == NULL) ? 1 : 0;
 }
 
-// 遍历红黑树
+/* 文本兼容包装 */
+KvsRbtreeErrCode rbtree_set(kvs_rbtree_t *inst, const char *key,
+                            const char *value) {
+  if (!key || !value)
+    return KVS_RBTREE_ERR_INVALID_PARAM;
+  return rbtree_set_len(inst, key, strlen(key), value, strlen(value));
+}
+
+char *rbtree_get(kvs_rbtree_t *inst, const char *key) {
+  if (!key || strlen(key) == 0)
+    return NULL;
+  return rbtree_get_len(inst, key, strlen(key), NULL);
+}
+
+KvsRbtreeErrCode rbtree_del(kvs_rbtree_t *inst, const char *key) {
+  if (!key || strlen(key) == 0)
+    return KVS_RBTREE_ERR_INVALID_PARAM;
+  return rbtree_del_len(inst, key, strlen(key));
+}
+
+KvsRbtreeErrCode rbtree_mod(kvs_rbtree_t *inst, const char *key,
+                            const char *new_value) {
+  if (!key || strlen(key) == 0 || !new_value)
+    return KVS_RBTREE_ERR_INVALID_PARAM;
+  return rbtree_mod_len(inst, key, strlen(key), new_value, strlen(new_value));
+}
+
+int rbtree_exist(kvs_rbtree_t *inst, const char *key) {
+  if (!key || strlen(key) == 0)
+    return -1;
+  return rbtree_exist_len(inst, key, strlen(key));
+}
+
 void rbtree_traverse(kvs_rbtree_t *inst, KvsRbtreeTraverseFunc callback,
-                         void *user_data) {
-  if (!inst || !callback) {
+                     void *user_data) {
+  if (!inst || !callback)
     return;
-  }
   rbtree_traverse_node(inst, inst->root, callback, user_data);
 }

@@ -61,12 +61,13 @@ static void rdb_buf_write(RdbBuf *buf, const void *src, size_t n) {
 }
 
 // 写入一条二进制键值对：[4字节klen][4字节vlen][key bytes][value bytes]
-static void rdb_buf_kv(RdbBuf *buf, const char *key, const char *value) {
-  uint32_t klen = (uint32_t)strlen(key);
-  uint32_t vlen = (uint32_t)strlen(value);
+static void rdb_buf_kv(RdbBuf *buf, const char *key, size_t klen,
+                       const char *value, size_t vlen) {
+  uint32_t k32 = (uint32_t)klen;
+  uint32_t v32 = (uint32_t)vlen;
   rdb_buf_ensure(buf, 8 + klen + vlen);
-  rdb_buf_write(buf, &klen, 4);
-  rdb_buf_write(buf, &vlen, 4);
+  rdb_buf_write(buf, &k32, 4);
+  rdb_buf_write(buf, &v32, 4);
   rdb_buf_write(buf, key, klen);
   rdb_buf_write(buf, value, vlen);
 }
@@ -102,19 +103,21 @@ static void rdb_buf_section(RdbBuf *buf, const char *type, uint64_t count) {
 static void rdb_rbtree_cb(const void *key, const void *value,
                           KvsRbtreeColor color, void *user_data) {
   (void)color;
-  rdb_buf_kv((RdbBuf *)user_data, (const char *)key, (const char *)value);
+  rdb_buf_kv((RdbBuf *)user_data, (const char *)key, sds_len((kvs_sds)key),
+             (const char *)value, sds_len((kvs_sds)value));
 }
 
 static void rdb_buf_hash(RdbBuf *buf, kvs_hash_t *hash) {
   for (int i = 0; i < hash->max_slots; i++) {
     for (hashnode_t *node = hash->nodes[i]; node; node = node->next)
-      rdb_buf_kv(buf, node->key, node->value);
+      rdb_buf_kv(buf, node->key, sds_len(node->key), node->value,
+                 sds_len(node->value));
   }
 }
 
 static void rdb_buf_skiplist(RdbBuf *buf, kvs_skiplist_t *sl) {
   for (Node *n = sl->header->forward[0]; n; n = n->forward[0])
-    rdb_buf_kv(buf, n->key, n->value);
+    rdb_buf_kv(buf, n->key, sds_len(n->key), n->value, sds_len(n->value));
 }
 
 /* ==================== 快照对象生命周期 ==================== */
