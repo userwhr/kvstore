@@ -32,6 +32,9 @@ int kvs_rocks_load_all(void);
 /* 四个 KV 结构：写/删 */
 int kvs_rocks_set(int type, const char *key, const char *val, size_t vlen);
 int kvs_rocks_del(int type, const char *key);
+int kvs_rocks_set_len(int type, const void *key, size_t klen,
+                      const void *val, size_t vlen);
+int kvs_rocks_del_len(int type, const void *key, size_t klen);
 
 /* List：按参数顺序 push */
 int kvs_rocks_list_push(const char *key, char *const elems[], int n, int left);
