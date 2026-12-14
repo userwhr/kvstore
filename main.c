@@ -70,11 +70,11 @@ int main(int argc, char *argv[]) {
 
   startup_banner();
 
-  if (load_config("./kvstore.conf") != 0) {
-    log_error("Failed to load config: ./kvstore.conf");
+  if (load_config("./kvstore.yaml") != 0) {
+    log_error("Failed to load config: ./kvstore.yaml");
     exit(EXIT_FAILURE);
   }
-  startup_config_summary("./kvstore.conf");
+  startup_config_summary("./kvstore.yaml");
 
   /* 复制 backlog：master 写成功后按 seq 追加，供全量同步后的增量补发使用 */
   if (repl_backlog_init(REPL_DEFAULT_MAX_ENTRIES, REPL_DEFAULT_MAX_BYTES) != 0) {

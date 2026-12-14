@@ -56,21 +56,21 @@ make
 redis-cli -p 6379 ping
 ```
 
-默认读取当前目录的 `kvstore.conf`。
+默认读取当前目录的 `kvstore.yaml`。
 
 ## 配置
 
-常用配置项（完整配置见 [`kvstore.conf`](kvstore.conf)）：
+常用配置项（完整配置见 [`kvstore.yaml`](kvstore.yaml)）：
 
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
-| `PORT` | `6379` | 服务端口 |
-| `IO_THREADS` | `1` | IO 线程数（含主线程），1 = 串行 |
-| `MAX_BULK_LEN` | `16mb` | 单条命令/响应上限，支持 `k/kb/m/mb/g/gb` |
-| `ENABLE_FULL_PERSIST` | `yes` | RDB 全量快照 |
-| `ENABLE_ROCKSDB_PERSIST` | `yes` | RocksDB 状态持久化 |
-| `ROCKSDB_SYNC` | `everysec` | `no` / `everysec` / `always` |
-| `ENABLE_SLAVE` | `no` | 从节点模式 |
+| `server.port` | `6379` | 服务端口 |
+| `server.io_threads` | `1` | IO 线程数（含主线程），1 = 串行 |
+| `server.max_bulk_len` | `16mb` | 单条命令/响应上限，支持 `k/kb/m/mb/g/gb` |
+| `persistence.rdb` | `yes` | RDB 全量快照 |
+| `persistence.rocksdb` | `yes` | RocksDB 状态持久化 |
+| `persistence.rocksdb_sync` | `everysec` | `no` / `everysec` / `always` |
+| `replication.enabled` | `no` | 从节点模式 |
 
 ## 启动与日志
 
@@ -112,7 +112,7 @@ kvstore/
 ├── docs/              # 设计文档与测试说明
 ├── test/              # 单元/验收/性能工具
 ├── scripts/           # 辅助脚本
-├── kvstore.conf
+├── kvstore.yaml
 └── makefile
 ```
 

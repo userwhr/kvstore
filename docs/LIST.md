@@ -100,8 +100,9 @@ FIFO 执行、无任务时不空转」的队列场景，可直接被 `redis-cli`
 ## 配置项
 
 ```conf
-# kvstore.conf
-ENABLE_LIST yes   # 默认开启；关闭后 list 命令返回 -ERR list storage is disabled
+# kvstore.yaml
+structures:
+  list: yes   # 默认开启；关闭后 list 命令返回 -ERR list storage is disabled
 ```
 
 ## 测试与压测

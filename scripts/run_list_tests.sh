@@ -9,7 +9,7 @@
 #
 # 说明：
 #   - 需要 python3（仅标准库）；redis-cli 可选；
-#   - 服务端口 6390（test/run/kvstore.conf，缺失时自动生成），持久化用例使用 6395；
+#   - 服务端口 6390（test/run/kvstore.yaml，缺失时自动生成），持久化用例使用 6395；
 #   - 若本机安装了 redis-server 且 6399 空闲，会额外做一次与真实 Redis 的差分对比；
 #   - 退出码 0 表示全部通过。
 # ============================================================================
@@ -71,24 +71,27 @@ fi
 
 mkdir -p "$RUN_DIR/log"
 
-# 生成测试用配置（不入库，避免误改仓库根目录的 kvstore.conf）
-if [ ! -f "$RUN_DIR/kvstore.conf" ]; then
-  cat > "$RUN_DIR/kvstore.conf" <<'CONF'
-# 测试用配置（FEAT-001 List 验收）
-ENABLE_FULL_PERSIST no
-ENABLE_ROCKSDB_PERSIST no
-LOG_PATH "./log/full.rdb"
-BUFFER_LENGTH 10240
-ENABLE_RBTREE yes
-ENABLE_HASH yes
-ENABLE_SKIPLIST yes
-ENABLE_LIST yes
-ENABLE_SLAVE no
-SLAVE_OF_IP ""
-SLAVE_OF_PORT 6379
-SLAVE_RDMA_PORT 4000
-PORT 6390
-MAX_SLAVES 16
+# 生成测试用配置（不入库，避免误改仓库根目录的 kvstore.yaml）
+if [ ! -f "$RUN_DIR/kvstore.yaml" ]; then
+  cat > "$RUN_DIR/kvstore.yaml" <<'CONF'
+server:
+  port: 6390
+  io_threads: 1
+  max_bulk_len: 16mb
+persistence:
+  rdb: no
+  rocksdb: no
+structures:
+  rbtree: yes
+  hash: yes
+  skiplist: yes
+  list: yes
+replication:
+  enabled: no
+  master_ip: ""
+  master_port: 6379
+  rdma_port: 4000
+  max_slaves: 16
 CONF
 fi
 

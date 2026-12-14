@@ -45,7 +45,7 @@ int main(int argc, char *argv[]) {
   }
 
   /* 加载配置文件（ebpf_forwarder.c 需要 g_config.port） */
-  if (load_config("./kvstore.conf") != 0) {
+  if (load_config("./kvstore.yaml") != 0) {
     fprintf(stderr, "[Forwarder-Main] Failed to load config file\n");
     return EXIT_FAILURE;
   }

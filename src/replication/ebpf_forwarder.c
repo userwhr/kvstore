@@ -666,7 +666,7 @@ int ebpf_forwarder_run(int uds_fd) {
   /* 初始化 slave 数组 */
   forwarder_slaves_init();
 
-  /* 从配置读取从节点上限（forwarder 也加载同一份 kvstore.conf） */
+  /* 从配置读取从节点上限（forwarder 也加载同一份 kvstore.yaml） */
   forwarder_max_slaves = g_config.max_slaves;
   if (forwarder_max_slaves <= 0 ||
       forwarder_max_slaves > FORWARDER_MAX_SLAVES)
