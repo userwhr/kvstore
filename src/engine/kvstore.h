@@ -42,8 +42,9 @@ int execute_recovered_cmds(const char *file);
 int react_entrence(unsigned short port);
 int kvs_split_multi_cmd(char *msg, char *cmds[]);
 int kvs_split_token(char *msg, char *tokens[]);
-kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
-                                 char *response, int resp_cap);
+kvs_result_t kvs_filter_protocol(int fd, char *tokens[], const int *lens,
+                                 char *msg, int count, char *response,
+                                 int resp_cap);
 
 /* WAL 预写已移除：持久化统一走 RocksDB 状态库（见 kvs_rocksdb.h） */
 

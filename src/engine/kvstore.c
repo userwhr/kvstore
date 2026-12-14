@@ -270,11 +270,30 @@ static int cmdMetaCount(void) {
   return COMMAND_COUNT < KVS_CMD_MAX ? COMMAND_COUNT : KVS_CMD_MAX;
 }
 
-kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
-                                 char *response, int resp_cap) {
+static size_t tok_len(const int *lens, int i, const char *tok) {
+  return lens ? (size_t)lens[i] : strlen(tok);
+}
+
+/* 输出 RESP bulk string；cap 不够时返回负值，让调用方扩容后重试 */
+static int resp_bulk(char *response, int resp_cap, const char *data,
+                     size_t len) {
+  if (len + 32 > (size_t)resp_cap)
+    return -(int)(len + 32);
+  int n = snprintf(response, (size_t)resp_cap, "$%zu\r\n", len);
+  if (n < 0 || (size_t)n + len + 2 > (size_t)resp_cap)
+    return -(int)(len + 32);
+  if (len)
+    memcpy(response + n, data, len);
+  response[n + (int)len] = '\r';
+  response[n + (int)len + 1] = '\n';
+  return n + (int)len + 2;
+}
+
+kvs_result_t kvs_filter_protocol(int fd, char *tokens[], const int *lens,
+                                 char *msg, int count, char *response,
+                                 int resp_cap) {
   kvs_result_t result = {0};
   result.client_type = CLIENT_TYPE_NORMAL;
-  int len_rsp = 0;
 
   /* 没有可写的响应缓冲区：直接返回，避免空指针写入 */
   if (response == NULL || resp_cap <= 0) {
@@ -319,19 +338,24 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       length = sprintf(response, "-syntax error\r\n");
       break;
     }
-    ret = hash_set(global_hash, tokens[1], tokens[2]);
+    ret = hash_set_len(global_hash, tokens[1], tok_len(lens, 1, tokens[1]),
+                       tokens[2], tok_len(lens, 2, tokens[2]));
     if (ret < 0) {
       length = sprintf(response, "-MSG ERR\r\n");
     } else if (ret == 0) {
       result.need_repl = 1;
-      kvs_rocks_set(KVS_RS_HASH, tokens[1], tokens[2], strlen(tokens[2]));
+      kvs_rocks_set_len(KVS_RS_HASH, tokens[1], tok_len(lens, 1, tokens[1]),
+                        tokens[2], tok_len(lens, 2, tokens[2]));
       length = sprintf(response, "+OK\r\n");
     } else {
       // key 已存在，覆盖旧值
-      int mod_ret = hash_mod(global_hash, tokens[1], tokens[2]);
+      int mod_ret = hash_mod_len(global_hash, tokens[1],
+                                 tok_len(lens, 1, tokens[1]), tokens[2],
+                                 tok_len(lens, 2, tokens[2]));
       if (mod_ret == 0) {
         result.need_repl = 1;
-        kvs_rocks_set(KVS_RS_HASH, tokens[1], tokens[2], strlen(tokens[2]));
+        kvs_rocks_set_len(KVS_RS_HASH, tokens[1], tok_len(lens, 1, tokens[1]),
+                        tokens[2], tok_len(lens, 2, tokens[2]));
         length = sprintf(response, "+OK\r\n");
       } else {
         length = sprintf(response, "-ERR overwrite failed\r\n");
@@ -345,17 +369,14 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       length = sprintf(response, "-syntax error\r\n");
       break;
     }
-    char *result_kv = hash_get(global_hash, tokens[1]);
-    if (result_kv == NULL) {
+    size_t val_len = 0;
+    const char *result_kv =
+        hash_get_len(global_hash, tokens[1], tok_len(lens, 1, tokens[1]),
+                     &val_len);
+    if (result_kv == NULL)
       length = sprintf(response, "-KEY NO EXIST\r\n");
-    } else {
-      int val_len = strlen(result_kv);
-      if (val_len + 32 > resp_cap) {
-        length = -(val_len + 32); /* 需要更大的响应缓冲，由调用方扩容后重试 */
-        break;
-      }
-      length = sprintf(response, "$%d\r\n%s\r\n", val_len, result_kv);
-    }
+    else
+      length = resp_bulk(response, resp_cap, result_kv, val_len);
     break;
   }
 
@@ -365,10 +386,10 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       length = sprintf(response, "-syntax error\r\n");
       break;
     }
-    ret = hash_del(global_hash, tokens[1]);
+    ret = hash_del_len(global_hash, tokens[1], tok_len(lens, 1, tokens[1]));
     if (ret == 0) {
       result.need_repl = 1;
-      kvs_rocks_del(KVS_RS_HASH, tokens[1]);
+      kvs_rocks_del_len(KVS_RS_HASH, tokens[1], tok_len(lens, 1, tokens[1]));
       length = sprintf(response, "+OK\r\n");
     } else if (ret == -1) {
       length = sprintf(response, "-KEY NO EXIST\r\n");
@@ -383,12 +404,14 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       length = sprintf(response, "-syntax error\r\n");
       break;
     }
-    ret = hash_mod(global_hash, tokens[1], tokens[2]);
+    ret = hash_mod_len(global_hash, tokens[1], tok_len(lens, 1, tokens[1]),
+                       tokens[2], tok_len(lens, 2, tokens[2]));
     if (ret < 0) {
       length = sprintf(response, "-Param Error\r\n");
     } else if (ret == 0) {
       result.need_repl = 1;
-      kvs_rocks_set(KVS_RS_HASH, tokens[1], tokens[2], strlen(tokens[2]));
+      kvs_rocks_set_len(KVS_RS_HASH, tokens[1], tok_len(lens, 1, tokens[1]),
+                        tokens[2], tok_len(lens, 2, tokens[2]));
       length = sprintf(response, "+OK\r\n");
     } else if (ret > 0) {
       length = sprintf(response, "-KEY NO EXIST\r\n");
@@ -401,7 +424,7 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       length = sprintf(response, "-syntax error\r\n");
       break;
     }
-    ret = hash_exist(global_hash, tokens[1]);
+    ret = hash_exist_len(global_hash, tokens[1], tok_len(lens, 1, tokens[1]));
     if (ret == 0) {
       length = sprintf(response, "+EXIST\r\n");
     } else {
@@ -415,12 +438,15 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       length = sprintf(response, "-syntax error\r\n");
       break;
     }
-    ret = rbtree_set(global_rbtree, tokens[1], tokens[2]);
+    ret = rbtree_set_len(global_rbtree, tokens[1], tok_len(lens, 1, tokens[1]),
+                         tokens[2], tok_len(lens, 2, tokens[2]));
     result.need_repl = 1;
     if (ret < 0) {
       length = sprintf(response, "-ERR error\r\n");
     } else if (ret == 0) {
-      kvs_rocks_set(KVS_RS_RBTREE, tokens[1], tokens[2], strlen(tokens[2]));
+      kvs_rocks_set_len(KVS_RS_RBTREE, tokens[1],
+                        tok_len(lens, 1, tokens[1]), tokens[2],
+                        tok_len(lens, 2, tokens[2]));
       length = sprintf(response, "+OK\r\n");
     } else if (ret > 0) {
       length = sprintf(response, "+exist\r\n");
@@ -433,20 +459,16 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       length = sprintf(response, "-syntax error\r\n");
       break;
     }
-    char *result_2 = rbtree_get(global_rbtree, tokens[1]);
-    if (result_2 == NULL) {
+    size_t val_len = 0;
+    char *result_2 =
+        rbtree_get_len(global_rbtree, tokens[1], tok_len(lens, 1, tokens[1]),
+                       &val_len);
+    if (result_2 == NULL)
       length = sprintf(response, "-key no exist\r\n");
-    } else {
-      int val_len = strlen(result_2);
-      if (val_len + 32 > resp_cap) {
-        length = snprintf(response, (size_t)resp_cap,
-                          "-ERR value too large for response buffer\r\n");
-        free(result_2);
-        break;
-      }
-      length = sprintf(response, "$%d\r\n%s\r\n", val_len, result_2);
+    else {
+      length = resp_bulk(response, resp_cap, result_2, val_len);
+      free(result_2);
     }
-    free(result_2);
     break;
   }
 
@@ -456,12 +478,12 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       length = sprintf(response, "-syntax error\r\n");
       break;
     }
-    ret = rbtree_del(global_rbtree, tokens[1]);
+    ret = rbtree_del_len(global_rbtree, tokens[1], tok_len(lens, 1, tokens[1]));
     if (ret == -1) {
       length = sprintf(response, "-ERR error\r\n");
     } else if (ret == 0) {
       result.need_repl = 1;
-      kvs_rocks_del(KVS_RS_RBTREE, tokens[1]);
+      kvs_rocks_del_len(KVS_RS_RBTREE, tokens[1], tok_len(lens, 1, tokens[1]));
       length = sprintf(response, "+OK\r\n");
     } else {
       /* ret > 0: KVS_RBTREE_ERR_KEY_NOT_EXIST
@@ -477,12 +499,15 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       length = sprintf(response, "-syntax error\r\n");
       break;
     }
-    ret = rbtree_mod(global_rbtree, tokens[1], tokens[2]);
+    ret = rbtree_mod_len(global_rbtree, tokens[1], tok_len(lens, 1, tokens[1]),
+                         tokens[2], tok_len(lens, 2, tokens[2]));
     if (ret < 0) {
       length = sprintf(response, "-ERR error\r\n");
     } else if (ret == 0) {
       result.need_repl = 1;
-      kvs_rocks_set(KVS_RS_RBTREE, tokens[1], tokens[2], strlen(tokens[2]));
+      kvs_rocks_set_len(KVS_RS_RBTREE, tokens[1],
+                        tok_len(lens, 1, tokens[1]), tokens[2],
+                        tok_len(lens, 2, tokens[2]));
       length = sprintf(response, "+OK\r\n");
     } else if (ret > 0) {
       length = sprintf(response, "-ERR key not exist\r\n");
@@ -495,7 +520,7 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       length = sprintf(response, "-syntax error\r\n");
       break;
     }
-    ret = rbtree_exist(global_rbtree, tokens[1]);
+    ret = rbtree_exist_len(global_rbtree, tokens[1], tok_len(lens, 1, tokens[1]));
     if (ret == 0) {
       length = sprintf(response, "+exist\r\n");
     } else {
@@ -509,12 +534,16 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       length = sprintf(response, "-syntax error\r\n");
       break;
     }
-    ret = skiplist_set(global_skiplist, tokens[1], tokens[2]);
+    ret = skiplist_set_len(global_skiplist, tokens[1],
+                           tok_len(lens, 1, tokens[1]), tokens[2],
+                           tok_len(lens, 2, tokens[2]));
     result.need_repl = 1;
     if (ret < 0) {
       length = sprintf(response, "-ERR error\r\n");
     } else if (ret == 0) {
-      kvs_rocks_set(KVS_RS_SKIPLIST, tokens[1], tokens[2], strlen(tokens[2]));
+      kvs_rocks_set_len(KVS_RS_SKIPLIST, tokens[1],
+                        tok_len(lens, 1, tokens[1]), tokens[2],
+                        tok_len(lens, 2, tokens[2]));
       length = sprintf(response, "+OK\r\n");
     } else if (ret > 0) {
       length = sprintf(response, "-ERR KEY EXIST\r\n");
@@ -527,20 +556,16 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       length = sprintf(response, "-syntax error\r\n");
       break;
     }
-    char *result_sk = skiplist_get(global_skiplist, tokens[1]);
-    if (result_sk == NULL) {
+    size_t val_len = 0;
+    char *result_sk =
+        skiplist_get_len(global_skiplist, tokens[1],
+                         tok_len(lens, 1, tokens[1]), &val_len);
+    if (result_sk == NULL)
       length = sprintf(response, "-ERR no exist\r\n");
-    } else {
-      int val_len = strlen(result_sk);
-      if (val_len + 32 > resp_cap) {
-        length = snprintf(response, (size_t)resp_cap,
-                          "-ERR value too large for response buffer\r\n");
-        free(result_sk);
-        break;
-      }
-      length = sprintf(response, "$%d\r\n%s\r\n", val_len, result_sk);
+    else {
+      length = resp_bulk(response, resp_cap, result_sk, val_len);
+      free(result_sk);
     }
-    free(result_sk);
     break;
   }
 
@@ -550,12 +575,13 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       length = sprintf(response, "-syntax error\r\n");
       break;
     }
-    ret = skiplist_del(global_skiplist, tokens[1]);
+    ret = skiplist_del_len(global_skiplist, tokens[1],
+                           tok_len(lens, 1, tokens[1]));
     if (ret == -1) {
       length = sprintf(response, "-ERR error\r\n");
     } else if (ret == 0) {
       result.need_repl = 1;
-      kvs_rocks_del(KVS_RS_SKIPLIST, tokens[1]);
+      kvs_rocks_del_len(KVS_RS_SKIPLIST, tokens[1], tok_len(lens, 1, tokens[1]));
       length = sprintf(response, "+OK\r\n");
     }
     break;
@@ -566,12 +592,16 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       length = sprintf(response, "-syntax error\r\n");
       break;
     }
-    ret = skiplist_mod(global_skiplist, tokens[1], tokens[2]);
+    ret = skiplist_mod_len(global_skiplist, tokens[1],
+                           tok_len(lens, 1, tokens[1]), tokens[2],
+                           tok_len(lens, 2, tokens[2]));
     if (ret < 0) {
       length = sprintf(response, "-ERR error\r\n");
     } else if (ret == 0) {
       result.need_repl = 1;
-      kvs_rocks_set(KVS_RS_SKIPLIST, tokens[1], tokens[2], strlen(tokens[2]));
+      kvs_rocks_set_len(KVS_RS_SKIPLIST, tokens[1],
+                        tok_len(lens, 1, tokens[1]), tokens[2],
+                        tok_len(lens, 2, tokens[2]));
       length = sprintf(response, "+OK\r\n");
     } else if (ret > 0) {
       length = sprintf(response, "-ERR key not exist\r\n");
@@ -584,7 +614,8 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       length = sprintf(response, "-syntax error\r\n");
       break;
     }
-    ret = skiplist_exist(global_skiplist, tokens[1]);
+    ret = skiplist_exist_len(global_skiplist, tokens[1],
+                             tok_len(lens, 1, tokens[1]));
     if (ret == 0) {
       length = sprintf(response, "+exist\r\n");
     } else {
@@ -967,13 +998,8 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
       length = sprintf(response, "-syntax error\r\n");
       break;
     }
-    int echo_len = strlen(tokens[1]);
-    if (echo_len + 32 > resp_cap) {
-      length = snprintf(response, (size_t)resp_cap,
-                        "-ERR value too large for response buffer\r\n");
-      break;
-    }
-    length = sprintf(response, "$%d\r\n%s\r\n", echo_len, tokens[1]);
+    length = resp_bulk(response, resp_cap, tokens[1],
+                       tok_len(lens, 1, tokens[1]));
     break;
   }
   case FLUSHALL: {
@@ -1076,7 +1102,6 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], char *msg, int count,
     length = sprintf(response, "-ERR empty response\r\n");
   }
 
-  len_rsp = strlen(response);
-  result.len = len_rsp;
+  result.len = length;
   return result;
 }

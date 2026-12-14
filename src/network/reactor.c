@@ -559,7 +559,7 @@ static void execute_one_cmd(conn_t *conn, int fd, char *tokens[], int argc,
 
   kvs_result_t kvs_ret;
   for (int attempt = 0; attempt < 8; attempt++) {
-    kvs_ret = kvs_filter_protocol(fd, tokens, msg, argc,
+    kvs_ret = kvs_filter_protocol(fd, tokens, lens, msg, argc,
                                   conn->wbuffer + curr_off, cap);
     if (kvs_ret.len >= 0) break;
 
