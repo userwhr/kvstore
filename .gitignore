@@ -57,6 +57,8 @@ redis*
 kv*
 !src/kvs_rocksdb.c
 !include/kvs_rocksdb.h
+!src/engine/kvs_engine.c
+!src/engine/kvs_engine.h
 # ===================== FEAT-001 List 验收脚本 =====================
 # 例外：List 验收脚本需要入库（必须写在 *.py 之后才能生效）
 !test/test_list_acceptance.py

@@ -1,13 +1,10 @@
-/* 固定大小 fork-join 线程池：静态分片、零分配、先自旋后睡眠 */
+/* 固定大小 fork-join 线程池：进程内单例、静态分片、零分配、先自旋后睡眠 */
 #include "thread_pool.h"
 
-#include <errno.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
-#include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
 /* 自旋轮数：约几十微秒。超过后转入条件变量睡眠，避免空闲时白烧 CPU。 */
 #define TP_SPIN_LIMIT 20000
@@ -34,14 +31,17 @@ struct tp_pool {
   pthread_cond_t cv_work;
   pthread_cond_t cv_done;
 
-  _Atomic uint64_t gen;     /* 每轮 +1，发布 fn/ctx */
-  _Atomic int pending;      /* 本轮尚未完成的 worker 数 */
-  _Atomic int shutdown;
+  _Atomic uint64_t gen; /* 每轮 +1，发布 fn/ctx */
+  _Atomic int pending;  /* 本轮尚未完成的 worker 数 */
 
   /* 以下两项在 gen 发布前写入，worker 观察到新 gen 后读取 */
   tp_task_fn fn;
   void *ctx;
 };
+
+/* 单例：进程生命周期内只创建一次，退出时随进程回收 */
+static tp_pool_t *g_pool = NULL;
+static pthread_mutex_t g_pool_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void *tp_worker_main(void *arg) {
   tp_worker_arg_t *wa = (tp_worker_arg_t *)arg;
@@ -53,24 +53,18 @@ static void *tp_worker_main(void *arg) {
     int spins = 0;
 
     while (gen == seen) {
-      if (atomic_load_explicit(&p->shutdown, memory_order_relaxed))
-        return NULL;
-
       if (++spins < TP_SPIN_LIMIT) {
         tp_cpu_relax();
         gen = atomic_load_explicit(&p->gen, memory_order_acquire);
         continue;
       }
 
-      /* 自旋超时：睡到下一轮派发（或销毁）。 */
+      /* 自旋超时：睡到下一轮派发 */
       pthread_mutex_lock(&p->mu);
-      while (atomic_load(&p->gen) == seen && !atomic_load(&p->shutdown))
+      while (atomic_load(&p->gen) == seen)
         pthread_cond_wait(&p->cv_work, &p->mu);
       gen = atomic_load(&p->gen);
-      int stop = atomic_load(&p->shutdown);
       pthread_mutex_unlock(&p->mu);
-      if (stop)
-        return NULL;
       break;
     }
 
@@ -89,9 +83,11 @@ static void *tp_worker_main(void *arg) {
       pthread_mutex_unlock(&p->mu);
     }
   }
+
+  return NULL; /* worker 只在进程退出时消失，循环不会自然结束 */
 }
 
-tp_pool_t *tp_create(int nworkers) {
+static tp_pool_t *tp_pool_create(int nworkers) {
   if (nworkers < 0)
     return NULL;
 
@@ -102,7 +98,6 @@ tp_pool_t *tp_create(int nworkers) {
   p->nworkers = nworkers;
   atomic_init(&p->gen, 0);
   atomic_init(&p->pending, 0);
-  atomic_init(&p->shutdown, 0);
 
   if (pthread_mutex_init(&p->mu, NULL) != 0) {
     free(p);
@@ -147,32 +142,28 @@ tp_pool_t *tp_create(int nworkers) {
   return p;
 }
 
-void tp_destroy(tp_pool_t *p) {
-  if (!p)
-    return;
-
-  atomic_store(&p->shutdown, 1);
-  pthread_mutex_lock(&p->mu);
-  atomic_fetch_add(&p->gen, 1); /* 唤醒自旋/睡眠中的 worker */
-  pthread_cond_broadcast(&p->cv_work);
-  pthread_mutex_unlock(&p->mu);
-
-  for (int i = 0; i < p->nworkers; i++)
-    pthread_join(p->tids[i], NULL);
-
-  free(p->tids);
-  free(p->args);
-  pthread_cond_destroy(&p->cv_done);
-  pthread_cond_destroy(&p->cv_work);
-  pthread_mutex_destroy(&p->mu);
-  free(p);
+tp_pool_t *tp_init(int nworkers) {
+  pthread_mutex_lock(&g_pool_mu);
+  if (!g_pool)
+    g_pool = tp_pool_create(nworkers);
+  tp_pool_t *pool = g_pool;
+  pthread_mutex_unlock(&g_pool_mu);
+  return pool;
 }
 
-int tp_worker_count(const tp_pool_t *p) { return p ? p->nworkers : 0; }
+int tp_workers(void) {
+  pthread_mutex_lock(&g_pool_mu);
+  int n = g_pool ? g_pool->nworkers : 0;
+  pthread_mutex_unlock(&g_pool_mu);
+  return n;
+}
 
-int tp_run(tp_pool_t *p, tp_task_fn fn, void *ctx) {
+int tp_run(tp_task_fn fn, void *ctx) {
   if (!fn)
     return -1;
+
+  /* 初始化完成后只在主线程调用，无需加锁 */
+  tp_pool_t *p = g_pool;
   if (!p || p->nworkers == 0) {
     fn(ctx, 0);
     return 0;

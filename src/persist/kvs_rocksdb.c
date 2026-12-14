@@ -2,6 +2,7 @@
  * List 的 meta 存 head/tail/len，元素按 pos 大端编码，字典序即 head→tail。 */
 #define _GNU_SOURCE
 #include "kvs_rocksdb.h"
+#include "kvs_engine.h"
 #include "config.h"
 #include "kvstore.h"
 #include <rocksdb/c.h>
@@ -347,6 +348,7 @@ int kvs_rocks_take_error(void) {
 /* list 元素按 pos 升序排列，直接 RPUSH 即可还原顺序 */
 int kvs_rocks_load_all(void) {
   if (!g_enabled) return 0;
+  kvs_engine_t *eng = kvs_engine();
 
   rocksdb_iterator_t *it = rocksdb_create_iterator(g_db, g_ropt);
   if (!it) {
@@ -393,20 +395,20 @@ int kvs_rocks_load_all(void) {
     switch (type) {
     case 1: /* 旧版 array 数据，并入 hash */
     case KVS_RS_HASH:
-      if (g_config.enable_hash && global_hash) {
-        hash_set_len(global_hash, name, nlen, val, vlen);
+      if (g_config.enable_hash && eng->hash) {
+        hash_set_len(eng->hash, name, nlen, val, vlen);
         n_hash++;
       }
       break;
     case KVS_RS_RBTREE:
-      if (g_config.enable_rbtree && global_rbtree) {
-        rbtree_set_len(global_rbtree, name, nlen, val, vlen);
+      if (g_config.enable_rbtree && eng->rbtree) {
+        rbtree_set_len(eng->rbtree, name, nlen, val, vlen);
         n_rbtree++;
       }
       break;
     case KVS_RS_SKIPLIST:
-      if (g_config.enable_skiplist && global_skiplist) {
-        skiplist_set_len(global_skiplist, name, nlen, val, vlen);
+      if (g_config.enable_skiplist && eng->skiplist) {
+        skiplist_set_len(eng->skiplist, name, nlen, val, vlen);
         n_skip++;
       }
       break;
@@ -414,8 +416,8 @@ int kvs_rocks_load_all(void) {
       if (klen == nlen + 3) {
         n_list_key++; /* meta，位置信息留在 DB 里，恢复时不需要 */
       } else if (klen == nlen + 11) {
-        if (g_config.enable_list && global_list) {
-          list_push(global_list, name, v, vlen, 0, NULL);
+        if (g_config.enable_list && eng->list) {
+          list_push(eng->list, name, v, vlen, 0, NULL);
           n_list_elem++;
         }
       } else {

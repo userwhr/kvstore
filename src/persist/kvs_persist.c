@@ -1,6 +1,7 @@
 #include "config.h"
 #include "kvstore.h"
 #include "hash.h"
+#include "kvs_engine.h"
 #include "resp.h"
 #include "rdb_format.h"
 #include "crc32c.h"
@@ -132,6 +133,7 @@ int map_file_to_struct(file_content_t *fc) {
 }
 /* 执行同步表/回放命令（无回包、不写持久化） */
 static int apply_command_tokens(char *tokens[], int token_cnt) {
+  kvs_engine_t *eng = kvs_engine();
   // 安全校验
   if (tokens == NULL || tokens[0] == NULL || token_cnt < 1) {
     fprintf(stderr, "命令应用：无效指令参数\n");
@@ -150,46 +152,46 @@ static int apply_command_tokens(char *tokens[], int token_cnt) {
   switch (cmd) {
   // KV（hash）：SET/DEL/MOD
   case APPLY_SET:
-    if (hash_set(global_hash, tokens[1], tokens[2]) > 0)
-      hash_mod(global_hash, tokens[1], tokens[2]);
+    if (hash_set(eng->hash, tokens[1], tokens[2]) > 0)
+      hash_mod(eng->hash, tokens[1], tokens[2]);
     break;
   case APPLY_DEL:
-    hash_del(global_hash, tokens[1]);
+    hash_del(eng->hash, tokens[1]);
     break;
   case APPLY_MOD:
-    hash_mod(global_hash, tokens[1], tokens[2]);
+    hash_mod(eng->hash, tokens[1], tokens[2]);
     break;
 
   // 红黑树：RSET/RDEL/RMOD
   case APPLY_RSET:
-    rbtree_set(global_rbtree, tokens[1], tokens[2]);
+    rbtree_set(eng->rbtree, tokens[1], tokens[2]);
     break;
   case APPLY_RDEL:
-    rbtree_del(global_rbtree, tokens[1]);
+    rbtree_del(eng->rbtree, tokens[1]);
     break;
   case APPLY_RMOD:
-    rbtree_mod(global_rbtree, tokens[1], tokens[2]);
+    rbtree_mod(eng->rbtree, tokens[1], tokens[2]);
     break;
 
   // 跳表：SKSET/SKDEL/SKMOD
   case APPLY_SKSET:
-    skiplist_set(global_skiplist, tokens[1], tokens[2]);
+    skiplist_set(eng->skiplist, tokens[1], tokens[2]);
     break;
   case APPLY_SKDEL:
-    skiplist_del(global_skiplist, tokens[1]);
+    skiplist_del(eng->skiplist, tokens[1]);
     break;
   case APPLY_SKMOD:
-    skiplist_mod(global_skiplist, tokens[1], tokens[2]);
+    skiplist_mod(eng->skiplist, tokens[1], tokens[2]);
     break;
 
   // List（FEAT-001）：LPUSH/RPUSH 多参数循环插入
   case APPLY_LPUSH:
   case APPLY_RPUSH: {
     int left = (cmd == APPLY_LPUSH);
-    if (token_cnt < 3 || global_list == NULL) break;
+    if (token_cnt < 3 || eng->list == NULL) break;
     for (int i = 2; i < token_cnt; i++) {
       if (tokens[i])
-        list_push(global_list, tokens[1], tokens[i], strlen(tokens[i]), left, NULL);
+        list_push(eng->list, tokens[1], tokens[i], strlen(tokens[i]), left, NULL);
     }
     break;
   }
@@ -197,28 +199,28 @@ static int apply_command_tokens(char *tokens[], int token_cnt) {
   case APPLY_LPOP:
   case APPLY_RPOP: {
     int left = (cmd == APPLY_LPOP);
-    if (token_cnt < 2 || global_list == NULL) break;
-    free(list_pop(global_list, tokens[1], left, NULL));
+    if (token_cnt < 2 || eng->list == NULL) break;
+    free(list_pop(eng->list, tokens[1], left, NULL));
     break;
   }
 
   /* 全量/增量复制表可能出现 FLUSHALL */
   case APPLY_FLUSHALL: {
     if (g_config.enable_rbtree) {
-      rbtree_destroy(global_rbtree);
-      rbtree_create(global_rbtree);
+      rbtree_destroy(eng->rbtree);
+      rbtree_create(eng->rbtree);
     }
     if (g_config.enable_hash) {
-      hash_destory(global_hash);
-      hash_creat(global_hash, DEFAULT_TABLE_SIZE);
+      hash_destory(eng->hash);
+      hash_creat(eng->hash, DEFAULT_TABLE_SIZE);
     }
     if (g_config.enable_skiplist) {
-      skiplist_destory(global_skiplist);
-      skiplist_creat(global_skiplist);
+      skiplist_destory(eng->skiplist);
+      skiplist_creat(eng->skiplist);
     }
-    if (global_list) {
-      list_store_destroy(global_list);
-      list_store_init(global_list, LIST_INIT_BUCKETS);
+    if (eng->list) {
+      list_store_destroy(eng->list);
+      list_store_init(eng->list, LIST_INIT_BUCKETS);
     }
     break;
   }
@@ -311,6 +313,7 @@ int kvs_apply_commands(file_content_t *fc) {
 }
 
 int snapshot_restore_from_mmap(file_content_t *fc) {
+  kvs_engine_t *eng = kvs_engine();
   if (!fc || fc->file_data == MAP_FAILED || fc->file_size == 0) {
     printf("⚠️  空文件或映射失败，无需恢复\n");
     return 0;
@@ -448,7 +451,7 @@ int snapshot_restore_from_mmap(file_content_t *fc) {
           fprintf(stderr, "错误：list元素数据不完整 elen=%u\n", elen);
           return -1;
         }
-        list_push(global_list, key, data + pos, elen, 0, NULL);
+        list_push(eng->list, key, data + pos, elen, 0, NULL);
         pos += elen;
       }
       continue;
@@ -466,11 +469,11 @@ int snapshot_restore_from_mmap(file_content_t *fc) {
     // 插入数据结构
     if (strcmp(current_type, "array") == 0 ||
         strcmp(current_type, "hash") == 0) {
-      hash_set_len(global_hash, key, klen, value, vlen);
+      hash_set_len(eng->hash, key, klen, value, vlen);
     } else if (strcmp(current_type, "rbtree") == 0) {
-      rbtree_set_len(global_rbtree, key, klen, value, vlen);
+      rbtree_set_len(eng->rbtree, key, klen, value, vlen);
     } else if (strcmp(current_type, "skiplist") == 0) {
-      skiplist_set_len(global_skiplist, key, klen, value, vlen);
+      skiplist_set_len(eng->skiplist, key, klen, value, vlen);
     }
   }
   return 0;

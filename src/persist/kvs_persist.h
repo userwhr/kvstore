@@ -5,11 +5,6 @@
 #include "rbtree.h"
 #include "skiplist.h"
 
-extern kvs_rbtree_t *global_rbtree;
-extern kvs_hash_t *global_hash;
-extern kvs_skiplist_t *global_skiplist;
-extern kvs_list_store_t *global_list;
-
 void *kvs_malloc(size_t size);
 void kvs_free(void *ptr);
 // 双区分离：文件只读区 + 匿名可写区

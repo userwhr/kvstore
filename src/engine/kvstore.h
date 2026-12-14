@@ -36,7 +36,6 @@ typedef struct {
 } kvs_result_t;
 
 // kvstore.c的函数
-void kvs_init(void);
 int kvs_protocol(char *msg, int length, char *response);
 int execute_recovered_cmds(const char *file);
 int react_entrence(unsigned short port);
@@ -58,9 +57,6 @@ extern int g_listen_fd;
 // Slave 模式下：与 Master 的连接 fd（在 slave_service.c 中设置）
 // 仅在 Slave 端使用，Master 端使用 slave_manager.h 中的 API 管理多个 Slave
 extern int g_slave_fd;
-
-// List 存储（独立命名空间，FEAT-001）
-extern kvs_list_store_t *global_list;
 
 // Reactor 阻塞框架（reactor.c）：把当前连接挂起等待 keys 中的列表出现元素。
 // timeout_ms <= 0 表示永久阻塞。返回 0 成功挂起，-1 失败。

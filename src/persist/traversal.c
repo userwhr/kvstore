@@ -1,5 +1,6 @@
 #include "config.h"
 #include "hash.h"
+#include "kvs_engine.h"
 #include "iouringTodesk.h"
 #include "kvstore.h"
 #include "list.h"
@@ -14,11 +15,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-
-extern kvs_rbtree_t *global_rbtree;
-extern kvs_hash_t *global_hash;
-extern kvs_skiplist_t *global_skiplist;
-extern kvs_list_store_t *global_list;
 
 // ====================== RDB 快照构造（引用计数 + 异步落盘） ======================
 #define RDB_BUF_INIT_SIZE (1024 * 1024) // 初始 1MB
@@ -144,6 +140,7 @@ void rdb_snapshot_put(rdb_snapshot_t *snap) {
 /* ==================== 快照构造 ==================== */
 
 rdb_snapshot_t *rdb_snapshot_build(void) {
+  kvs_engine_t *eng = kvs_engine();
   RdbBuf buf;
   rdb_buf_init(&buf);
   if (buf.err) {
@@ -161,27 +158,27 @@ rdb_snapshot_t *rdb_snapshot_build(void) {
   }
 
   // 红黑树
-  if (g_config.enable_rbtree && global_rbtree) {
-    rdb_buf_section(&buf, "rbtree", (uint64_t)global_rbtree->count);
-    rbtree_traverse(global_rbtree, rdb_rbtree_cb, &buf);
+  if (g_config.enable_rbtree && eng->rbtree) {
+    rdb_buf_section(&buf, "rbtree", (uint64_t)eng->rbtree->count);
+    rbtree_traverse(eng->rbtree, rdb_rbtree_cb, &buf);
   }
 
   // 哈希
-  if (g_config.enable_hash && global_hash) {
-    rdb_buf_section(&buf, "hash", (uint64_t)global_hash->count);
-    rdb_buf_hash(&buf, global_hash);
+  if (g_config.enable_hash && eng->hash) {
+    rdb_buf_section(&buf, "hash", (uint64_t)eng->hash->count);
+    rdb_buf_hash(&buf, eng->hash);
   }
 
   // 跳表
-  if (g_config.enable_skiplist && global_skiplist) {
-    rdb_buf_section(&buf, "skiplist", (uint64_t)global_skiplist->count);
-    rdb_buf_skiplist(&buf, global_skiplist);
+  if (g_config.enable_skiplist && eng->skiplist) {
+    rdb_buf_section(&buf, "skiplist", (uint64_t)eng->skiplist->count);
+    rdb_buf_skiplist(&buf, eng->skiplist);
   }
 
   // List：每个 key 一条记录，元素按 head→tail 顺序写入
-  if (g_config.enable_list && global_list) {
-    rdb_buf_section(&buf, "list", (uint64_t)list_key_count(global_list));
-    list_foreach(global_list, rdb_buf_list_entry, &buf);
+  if (g_config.enable_list && eng->list) {
+    rdb_buf_section(&buf, "list", (uint64_t)list_key_count(eng->list));
+    list_foreach(eng->list, rdb_buf_list_entry, &buf);
   }
 
   /* 回填 payload 长度，并在文件尾追加 CRC32C */

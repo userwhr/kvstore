@@ -1,5 +1,6 @@
 #include "config.h"
 #include "ebpf_forwarder.h"
+#include "kvs_engine.h"
 #include "kvs_persist.h"
 #include "kvs_rocksdb.h"
 #include "kvstore.h"
@@ -87,8 +88,8 @@ int main(int argc, char *argv[]) {
   /* 客户端提前断开时 writev 可能触发 SIGPIPE，忽略后由返回值处理 */
   signal(SIGPIPE, SIG_IGN);
 
-  // 初始化数据结构
-  kvs_init();
+  // 初始化数据结构（单例，一次创建）
+  kvs_engine_init();
   cmdHashTableInit();  /* 初始化命令哈希表，O(1) 命令查找 */
   uringInit();
 

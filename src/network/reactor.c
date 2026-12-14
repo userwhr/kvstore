@@ -2,6 +2,7 @@
 #include "server.h"
 #include "iouringTodesk.h"
 #include "kvs_persist.h"
+#include "kvs_engine.h"
 #include "kvs_rocksdb.h"
 #include "config.h"
 #include "slave_manager.h"
@@ -103,7 +104,6 @@ typedef struct {
 
 static io_ctx_t *g_io_ctx = NULL; /* [g_io_threads]，下标 0 固定给主线程 */
 static int g_io_threads = 1;      /* 含主线程的总数 */
-static tp_pool_t *g_io_pool = NULL;
 
 /* 暂停屏障：同步线程在表关账前暂停主线程 */
 static int g_pause_event_fd = -1;
@@ -342,7 +342,8 @@ static void repl_append_rewritten(const char *cmd, const char *key) {
 }
 /* 唤醒等待者：事件循环末尾按 FIFO 调用，避免在 push 路径递归 */
 static void service_blocked(void) {
-  if (!global_list) return;
+  kvs_list_store_t *store = kvs_engine()->list;
+  if (!store) return;
 
   conn_t *c = g_blocked_head;
   while (c) {
@@ -354,10 +355,10 @@ static void service_blocked(void) {
     for (int i = 0; i < c->block_key_cnt; i++) {
       const char *key = c->block_keys[i];
       uint64_t llen = 0;
-      if (list_len(global_list, key, &llen) != 0 || llen == 0) continue;
+      if (list_len(store, key, &llen) != 0 || llen == 0) continue;
 
       size_t vlen = 0;
-      char *val = list_pop(global_list, key, c->block_is_left, &vlen);
+      char *val = list_pop(store, key, c->block_is_left, &vlen);
       if (!val) continue;
 
       int fd = c->fd;
@@ -368,7 +369,7 @@ static void service_blocked(void) {
           c->send_queue_cnt >= MAX_SEND_QUEUE ||
           conn_ensure_wbuf(c, base + need) != 0) {
         /* 元素过大 / 队列满：放回元素并返回错误，避免缓冲区越界 */
-        list_push(global_list, key, val, vlen, c->block_is_left, NULL);
+        list_push(store, key, val, vlen, c->block_is_left, NULL);
         free(val);
         static const char err[] = "-ERR element too large for response buffer\r\n";
         int elen = (int)sizeof(err) - 1;
@@ -391,7 +392,7 @@ static void service_blocked(void) {
       n += 2;
       if (conn_queue_push(c, base, n) != 0) {
         /* 理论上不可达（上面已检查），回退：放回元素并断开 */
-        list_push(global_list, key, val, vlen, c->block_is_left, NULL);
+        list_push(store, key, val, vlen, c->block_is_left, NULL);
         free(val);
         conn_block_detach(c);
         close_conn(fd);
@@ -1181,8 +1182,8 @@ int react_entrence(unsigned short port) {
 
   g_io_threads = 1;
   if (want > 1) {
-    g_io_pool = tp_create(want - 1);
-    g_io_threads = tp_worker_count(g_io_pool) + 1;
+    tp_init(want - 1);
+    g_io_threads = tp_workers() + 1;
     if (g_io_threads < 1)
       g_io_threads = 1;
   }
@@ -1263,7 +1264,7 @@ int react_entrence(unsigned short port) {
       round.n = npending;
       if (g_io_threads > 1 && npending >= g_io_threads) {
         round.nthreads = g_io_threads;
-        tp_run(g_io_pool, io_round_read, &round);
+        tp_run(io_round_read, &round);
       } else {
         round.nthreads = 1;
         io_round_read(&round, 0);
