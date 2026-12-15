@@ -1,0 +1,16 @@
+# 构建上下文是仓库根目录；BuildKit 优先使用 Dockerfile 同目录的专属忽略文件。
+.git
+.gitignore
+AGENTS.md
+build/
+log/
+kvstore
+debug
+slave
+noje
+kvstore_bin
+kv_client
+test/benchmark
+test/run/
+*.o
+*.d

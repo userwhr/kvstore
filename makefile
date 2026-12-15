@@ -168,6 +168,21 @@ test-list: $(TARGET)
 	./scripts/run_list_tests.sh
 
 # ============================================================================
+# Docker
+# ============================================================================
+docker-build:
+	docker build -f docker/Dockerfile -t kvstore:local .
+
+docker-up:
+	docker compose -f docker/docker-compose.yml up -d --build
+
+docker-down:
+	docker compose -f docker/docker-compose.yml down
+
+docker-logs:
+	docker compose -f docker/docker-compose.yml logs -f kvstore
+
+# ============================================================================
 # 清理
 # ============================================================================
 clean:
@@ -178,4 +193,5 @@ clean:
 
 .PHONY: all compile compile_debug compile_nojemalloc ebpf clean test bench \
 	test-list list-unit list-unit-asan repl-unit repl-unit-asan \
-	repl-table-unit repl-table-unit-asan nojemalloc
+	repl-table-unit repl-table-unit-asan nojemalloc \
+	docker-build docker-up docker-down docker-logs

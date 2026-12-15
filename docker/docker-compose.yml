@@ -1,0 +1,25 @@
+services:
+  kvstore:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: kvstore:local
+    # io_uring 需要放宽部分内核默认 seccomp 限制
+    security_opt:
+      - seccomp:unconfined
+    ports:
+      # 只给本机访问时改成 "127.0.0.1:6379:6379"
+      - "6379:6379"
+    volumes:
+      - kvstore-data:/app/log
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6379'"]
+      interval: 5s
+      timeout: 2s
+      retries: 30
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+volumes:
+  kvstore-data:
+    name: kvstore-data

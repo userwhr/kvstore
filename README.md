@@ -35,7 +35,7 @@ sudo apt-get update
 sudo apt-get install -y build-essential clang llvm \
     liburing-dev libibverbs-dev librdmacm-dev \
     libbpf-dev libelf-dev zlib1g-dev \
-    libjemalloc-dev libhiredis-dev
+    libjemalloc-dev librocksdb-dev libhiredis-dev
 ```
 
 需要 Linux 内核 >= 5.1、GCC >= 9，eBPF 部分需要 Clang/LLVM。
@@ -57,6 +57,37 @@ redis-cli -p 6379 ping
 ```
 
 默认读取当前目录的 `kvstore.yaml`。
+
+### Docker
+
+`docker/` 目录提供 `Dockerfile`、`docker-compose.yml` 和 `Dockerfile.dockerignore`，构建上下文是仓库根目录。镜像内已包含 `kvstore.yaml`，数据目录 `/app/log`（RocksDB + RDB）挂载到命名卷 `kvstore-data`。
+
+```bash
+docker compose -f docker/docker-compose.yml up -d --build
+docker compose -f docker/docker-compose.yml ps
+docker compose -f docker/docker-compose.yml logs -f kvstore
+redis-cli -p 6379 PING
+docker compose -f docker/docker-compose.yml down
+```
+
+- `docker compose down` 不会删除数据；需要清空时加 `-v`。
+- 默认把容器 6379 映射到宿主机 6379；只允许本机访问时改成 `127.0.0.1:6379:6379`。
+- 启动前确保宿主机 6379 没有被其他 KVStore 占用。
+- 容器需要 io_uring，compose 已设置 `seccomp:unconfined`。
+- `Dockerfile.dockerignore` 依赖 BuildKit（Docker 23+ 默认启用）。
+- 也可以使用 `make docker-up` / `make docker-down`。
+
+也可以单独构建并运行：
+
+```bash
+docker build -f docker/Dockerfile -t kvstore:local .
+docker run -d --name kvstore \
+    --restart unless-stopped \
+    --security-opt seccomp=unconfined \
+    -p 6379:6379 \
+    -v kvstore-data:/app/log \
+    kvstore:local
+```
 
 ## 配置
 
@@ -103,6 +134,10 @@ redis-cli -p 6379 ping
 ```
 kvstore/
 ├── main.c
+├── docker/
+│   ├── Dockerfile
+│   ├── Dockerfile.dockerignore
+│   └── docker-compose.yml
 ├── src/
 │   ├── core/          # 配置、mempool、io_uring、线程池
 │   ├── engine/        # hash、rbtree、skiplist、list、命令分发
