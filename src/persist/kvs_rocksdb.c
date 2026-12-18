@@ -319,12 +319,6 @@ int kvs_rocks_flushall(void) {
   return 0;
 }
 
-void kvs_rocks_compact(void) {
-  if (!g_enabled) return;
-  /* 阻塞：flush memtable 并合并，回收旧版本 */
-  rocksdb_compact_range(g_db, NULL, 0, NULL, 0);
-}
-
 void kvs_rocks_tick(void) {
   if (!g_enabled || g_config.rocksdb_sync != KVS_ROCKS_SYNC_EVERYSEC) return;
   uint64_t now = now_ms();

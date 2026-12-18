@@ -259,14 +259,10 @@ kvs_rocks_load_all()
 - list 的 meta 在元素前、元素按 pos 升序，因此逐个 RPUSH 即可还原顺序；
 - 恢复时间只与"活 key 数"有关，与历史写命令数无关。
 
-#### 2.4.5 SAVE 与 compaction
+#### 2.4.5 SAVE
 
-- `SAVE` 在 RocksDB 模式下会触发一次 `rocksdb_compact_range(NULL, NULL)`：
-  flush memtable、合并各层、丢弃被覆盖的旧版本；
-- 这是阻塞调用，几十 MB 数据耗时很短；数据更大时应改为后台触发，避免卡住
-  事件循环；
-- 不调用 compaction 时，旧版本也会被自动 compaction 慢慢回收，只是磁盘和
-  扫描量下降得慢一些。
+- `SAVE` 不再触发 RocksDB compaction，只按配置写 RDB 快照；
+- 被覆盖的旧版本由 RocksDB 后台自动 compaction 回收。
 
 #### 2.4.6 同步策略
 
@@ -306,7 +302,6 @@ RocksDB 是唯一的增量持久化；RDB 仍保留，用于 `SAVE` 和主从全
 - 200k key × 128 B（约 36 MB 写入）：批量写入 0.88 s（约 22.6 万 ops/s，
   500 条一批）；
 - `kill -9` 后重启：200k key **153 ms** 恢复，抽样值全部正确；
-- 覆盖写 10 万 key 后 `SAVE`：磁盘 **78 MB → 6.4 MB**（compaction 丢弃旧版本）；
 - `FLUSHALL` 后重启仍为空；list/rbtree/hash/skiplist 均能正确恢复；
 - `FLUSHALL` 后 RSS：51.6 MB → 27.5 MB（jemalloc arena purge）；
 - 1M 条记录冷开 + 全量遍历：0.34–0.48 s。
@@ -316,10 +311,9 @@ RocksDB 是唯一的增量持久化；RDB 仍保留，用于 `SAVE` 和主从全
 1. 内存仍保存全量数据（服务层），RocksDB 是 durable mirror；重启要全量扫回内存；
 2. LSM 写放大：磁盘占用约为 AOF 的 1.0–1.35 倍（compaction 前可能更高）；
 3. compaction 占 CPU/IO，4 vCPU 上必须限制后台线程数；
-4. `SAVE` 的 compaction 目前是同步的，大数据量下会卡主循环；
-5. 每条命令一次 RocksDB 写，`sync=always` 只有约 3.3k ops/s，强持久化要接受
+4. 每条命令一次 RocksDB 写，`sync=always` 只有约 3.3k ops/s，强持久化要接受
    这个成本或改用组提交；
-6. key 长度上限 64 KiB（`klen` 是 2 字节）。
+5. key 长度上限 64 KiB（`klen` 是 2 字节）。
 
 ### 2.7 验证
 
@@ -356,7 +350,6 @@ worker 线程：recv + RESP 解析（只读 socket，不碰数据结构）
 
 1. RocksDB 写组批：事件循环末尾把本轮所有写合成一个 `WriteBatch`，
    `sync=always` 下可用组提交换吞吐；
-2. `SAVE` compaction 移到后台线程，避免阻塞主循环；
-3. 主从全量同步改用 RocksDB `Checkpoint`，替代 RDB 序列化；
-4. 按 key 懒加载 + 淘汰，把"内存全量"改为"内存缓存"，进一步降低 RSS；
-5. IO 线程池在远端客户端场景重新压测，给出按核数的推荐配置。
+2. 主从全量同步改用 RocksDB `Checkpoint`，替代 RDB 序列化；
+3. 按 key 懒加载 + 淘汰，把"内存全量"改为"内存缓存"，进一步降低 RSS；
+4. IO 线程池在远端客户端场景重新压测，给出按核数的推荐配置。

@@ -299,7 +299,7 @@ def test_rocksdb():
                 c.cmd("rpush", "m", *[str(i) for i in range(1, 19)])
                 check("RocksDB：写前 q = [b c d]",
                       c.cmd("lrange", "q", "0", "-1") == ["b", "c", "d"])
-                # SAVE 会触发 RocksDB compaction，顺便验证不影响状态
+                # SAVE 不应影响 RocksDB 状态
                 c.cmd("save")
         finally:
             srv.stop(hard=True)  # kill -9：验证 WAL 崩溃恢复

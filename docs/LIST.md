@@ -66,7 +66,7 @@ FIFO 执行、无任务时不空转」的队列场景，可直接被 `redis-cli`
 - **RocksDB 状态持久化（默认开启）**：每个写命令在内存执行成功后按 key 写入 RocksDB
   （编码 `type|klen|key[|pos]`），重复 `SET` 同一 key 只保留最新版本，不再按历史命令
   堆积；启动时 `rocksdb_open()` 自动重放 WAL，再全量遍历逻辑 key 重建内存结构，
-  **不回放命令**。`SAVE` 会顺带触发一次全量 compaction 回收被覆盖的旧版本；
+  **不回放命令**；
   `ROCKSDB_SYNC` 支持 `no / everysec / always`，默认 `everysec`。RocksDB 与内存结构是
   「durable mirror + 内存服务层」的关系。
 - **RDB 全量快照**：用于 `SAVE`、退出落盘和主从全量同步；`list` 段格式为

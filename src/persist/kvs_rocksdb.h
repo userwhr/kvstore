@@ -44,9 +44,6 @@ int kvs_rocks_list_pop(const char *key, int left);
 /* 清空整个 key 空间 */
 int kvs_rocks_flushall(void);
 
-/* 全量 compaction（SAVE 时调用） */
-void kvs_rocks_compact(void);
-
 /* everysec：每秒 flush 一次 WAL */
 void kvs_rocks_tick(void);
 

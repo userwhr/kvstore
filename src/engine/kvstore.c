@@ -836,9 +836,6 @@ kvs_result_t kvs_filter_protocol(int fd, char *tokens[], const int *lens,
     if (g_config.enable_full_persist == 1) {
       dump_all_to_disk();
     }
-    /* RocksDB 状态库：顺便做一次全量 compaction，回收被覆盖的旧版本 */
-    if (kvs_rocks_enabled())
-      kvs_rocks_compact();
     /* 持久化关闭时 SAVE 是空操作，但依然要回包，否则客户端会一直等 */
     length = sprintf(response, "+OK\r\n");
     break;
