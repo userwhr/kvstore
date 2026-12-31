@@ -1113,7 +1113,6 @@ void reactor_resume(void) {
 
 int react_entrence(unsigned short port) {
 
-  tokenPoolInit();
   epfd = epoll_create(1);
 
   g_pause_event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);

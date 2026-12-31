@@ -260,56 +260,98 @@ void free_file_content(file_content_t *fc) {
   printf("✅ 资源释放完成\n");
 }
 
-/* 逐条解析 RESP 命令流并应用到存储引擎；返回 0 成功，-1 失败 */
+/* 批量解析 RESP 命令流并应用到存储引擎；token 放复用 arena，返回 0 成功，-1 失败 */
 int kvs_apply_commands(file_content_t *fc) {
-  // 空文件直接返回
   if (fc->file_size == 0 || fc->file_data == NULL) {
     printf("NO CMD TO APPLY\n");
     return 0;
   }
 
-  // 数据源：mmap映射的文件指令区 + 游标（替代原网络接收缓冲区）
   char *mmap_data = (char *)fc->file_data;
   size_t total_size = fc->file_size;
-  size_t processed = 0; // 已处理的指令字节数
+  size_t processed = 0;
 
-  // ====================== 完全复用你的原解析+执行循环逻辑
-  // ======================
+  resp_cmd_t *cmds = (resp_cmd_t *)malloc(sizeof(resp_cmd_t) * RESP_BATCH_MAX_CMDS);
+  char **toks = (char **)malloc(sizeof(char *) * RESP_BATCH_MAX_TOKS);
+  int arena_cap = RESP_BATCH_ARENA;
+  char *arena = (char *)malloc((size_t)arena_cap);
+  if (!cmds || !toks || !arena) {
+    free(cmds);
+    free(toks);
+    free(arena);
+    return -1;
+  }
+
+  int ret = 0;
+  resp_batch_t b;
   while (processed < total_size) {
-    char *curr_data = mmap_data + processed;
-    int remaining = total_size - processed;
+    size_t left = total_size - processed;
+    int remaining = left > 0x7fffffffUL ? 0x7fffffff : (int)left;
 
-    char *cmd = NULL;
-    char *params[PARSE_MAX_PARAMS] = {0};
-    int paramCnt = 0;
-    StoreType type;
+    /* 每条命令的 token 可能超过 1 MiB：预算不足且没有解析出命令时扩容重试 */
+    respBatchInit(&b, cmds, RESP_BATCH_MAX_CMDS, toks, RESP_BATCH_MAX_TOKS,
+                  arena, arena_cap);
+    int n = respParseBatch(mmap_data + processed, remaining, &b);
 
-    int consumed = parseRespKvOnePass(curr_data, remaining,
-                                      &cmd, &params[0], &paramCnt, &type);
-
-    if (consumed == 0)
-      break;
-    if (consumed < 0) {
-      fprintf(stderr, "❌ 指令格式错误，终止执行\n");
-      free(cmd);
-      for (int i = 0; i < paramCnt; i++) free(params[i]);
-      return -1;
+    if (n == 0 && b.status == RESP_PARSE_BUDGET) {
+      if (arena_cap >= remaining || arena_cap > 0x3fffffff) {
+        ret = -1;
+        break;
+      }
+      int new_cap = arena_cap * 2;
+      if (new_cap > remaining)
+        new_cap = remaining;
+      char *grown = (char *)realloc(arena, (size_t)new_cap);
+      if (!grown) {
+        ret = -1;
+        break;
+      }
+      arena = grown;
+      arena_cap = new_cap;
+      continue;
     }
 
-    char *tokens[20] = {0};
-    tokens[0] = cmd;
-    for (int i = 0; i < paramCnt; i++)
-      tokens[i + 1] = params[i];
+    for (int i = 0; i < n; i++) {
+      resp_cmd_t *c = &cmds[i];
+      if (c->flags & RESP_CMD_F_OVERFLOW) {
+        fprintf(stderr, "❌ 指令格式错误，终止执行\n");
+        ret = -1;
+        break;
+      }
+      char *tokens[RESP_MAX_TOKENS] = {0};
+      for (int t = 0; t < c->argc; t++)
+        tokens[t] = toks[c->tok_idx + t];
+      if (apply_command_tokens(tokens, c->argc) != 0) {
+        ret = -1;
+        break;
+      }
+    }
+    if (ret != 0)
+      break;
 
-    apply_command_tokens(tokens, paramCnt + 1);
-
-    free(cmd);
-    for (int i = 0; i < paramCnt; i++)
-      free(params[i]);
-
-    processed += consumed;
+    processed += (size_t)b.consumed;
+    if (b.status == RESP_PARSE_PROTO) {
+      fprintf(stderr, "❌ 指令格式错误，终止执行\n");
+      ret = -1;
+      break;
+    }
+    if (b.status == RESP_PARSE_INCOMPLETE)
+      break;
+    if (b.status == RESP_PARSE_BUDGET) {
+      if (b.consumed <= 0) {
+        ret = -1;
+        break;
+      }
+      continue;
+    }
+    if (b.status == RESP_PARSE_OK && b.consumed <= 0)
+      break;
   }
-  return 0;
+
+  free(cmds);
+  free(toks);
+  free(arena);
+  return ret;
 }
 
 int snapshot_restore_from_mmap(file_content_t *fc) {
